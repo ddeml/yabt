@@ -946,6 +946,13 @@ configured locations; they are not physical-alias or snapshot evidence. The
 configured local state directory is trusted per-user state and must not be
 modified concurrently by other software.
 
+For backup recovery, measure archive payload bytes separately from metadata
+and time to first useful work. Unchanged objects with validated source and
+target version evidence should require no archive payload download. Preserve
+explicit byte verification and never infer identity from a completion flag.
+See the [resume proposal](docs/backup-resume-validation.md) for the planned
+implementation and the limits of existing checkpoints.
+
 Actively review algorithm cost when implementing or changing code. Consider file
 count, directory count, path depth, payload size, provider calls, and retained
 memory. Identify repeated full-collection scans inside per-file/per-folder loops

@@ -1627,7 +1627,9 @@ The source audit found two production prerequisites at this bandwidth and size:
    replacement content. The synchronous API's size limit is a predictable cause,
    not only a hypothetical network failure.
 
-Proposed remedies, not yet implemented or approved as durable-format designs:
+The [backup resume design](backup-resume-validation.md) details the proposed
+evidence, migration strategy and offline acceptance criteria. These remedies
+are pending implementation and durable-format approval.
 
 - Publish bounded archive-side evidence for each completed folder/package,
   binding source fingerprints, actual hashes/lengths, projection identity, and
