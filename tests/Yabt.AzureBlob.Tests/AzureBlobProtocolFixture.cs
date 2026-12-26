@@ -16,6 +16,7 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
 {
     private readonly Dictionary<string, BlobState> _blobs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, byte[]>> _blocks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _leases = new(StringComparer.Ordinal);
     private long _version;
 
     public AzureBlobProtocolFixture()
@@ -49,13 +50,16 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
     internal DirectoryInfo ProgressDirectory { get; } = Directory.CreateTempSubdirectory();
     public int UncommittedBlockLimit { get; init; } = 100_000;
     public Func<HttpTestRequest, HttpTestResponse?>? Intercept { get; set; }
+    public Action<Dictionary<string, string>>? OnCopyProperties { get; set; }
+    public bool IsLeased(string key) => _leases.ContainsKey($"scope/{key}");
 
     public int UncommittedBlockCount(string key) => _blocks.GetValueOrDefault($"scope/{key}")?.Count ?? 0;
 
-    public void SetContent(string key, string value)
+    public void SetContent(string key, string value, long? virtualLength = null, string? origin = null)
     {
         var name = $"scope/{key}";
-        _blobs[name] = new(Encoding.UTF8.GetBytes(value), $"\"version-{++_version}\"");
+        var metadata = origin is null ? null : new Dictionary<string, string> { ["x-ms-meta-origin"] = origin };
+        _blobs[name] = new(Encoding.UTF8.GetBytes(value), $"\"version-{++_version}\"", virtualLength, metadata);
         _blocks.Remove(name);
     }
 
@@ -115,6 +119,16 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             return Error(412, "ConditionNotMet");
         }
 
+        if (request.Method == "PUT" && component == "lease")
+        {
+            if (existing is null) { return Error(404, "BlobNotFound"); }
+            return Lease(request, name, existing);
+        }
+        if (_leases.TryGetValue(name, out var lease) && (request.Method is "DELETE" or "PUT") &&
+            request.Headers.GetValueOrDefault("x-ms-lease-id") != lease)
+        {
+            return Error(412, "LeaseIdMismatchWithBlobOperation");
+        }
         if (request.Method == "GET" && component == "blocklist")
         {
             if (existing is null && pending is null) { return Error(404, "BlobNotFound"); }
@@ -128,8 +142,16 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
         }
         if (request.Method is "GET" or "HEAD")
         {
-            return existing is null ? Error(404, "BlobNotFound") :
-                new(200, existing.Bytes, BlobHeaders(existing));
+            if (existing is null && request.Method == "HEAD")
+            {
+                return new(404, Headers: new Dictionary<string, string> { ["x-ms-error-code"] = "BlobNotFound" });
+            }
+            if (existing is null) { return Error(404, "BlobNotFound"); }
+            // A sentinel models a huge payload. Never synthesize its body or serve a truncated GET.
+            if (request.Method == "GET" && existing.VirtualLength.HasValue) { return Error(500, "UnexpectedPayloadRead"); }
+            var headers = BlobHeaders(existing);
+            if (existing.CopyId is not null && request.Method == "HEAD") { OnCopyProperties?.Invoke(headers); }
+            return new(200, existing.Bytes, headers, OmitContentLength: !headers.ContainsKey("Content-Length"));
         }
         if (request.Method == "DELETE")
         {
@@ -155,6 +177,9 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                 }
                 bytes = content.ToArray();
             }
+            long? virtualLength = null;
+            var synchronous = string.Equals(request.Headers.GetValueOrDefault("x-ms-requires-sync"),
+                "true", StringComparison.OrdinalIgnoreCase);
             if (request.Headers.TryGetValue("x-ms-copy-source", out var copySource))
             {
                 var sourceName = Uri.UnescapeDataString(new Uri(copySource).AbsolutePath)["/testaccount/archive/".Length..];
@@ -163,20 +188,54 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                 {
                     return Error(412, "ConditionNotMet");
                 }
+                if (synchronous && source.VirtualLength > 256L * 1024 * 1024)
+                {
+                    return Error(409, "CopyBlobSourceSizeTooLarge");
+                }
                 bytes = source.Bytes;
+                virtualLength = source.VirtualLength;
             }
 
-            var blob = new BlobState(bytes, $"\"version-{++_version}\"");
+            var metadata = request.Headers
+                .Where(header => header.Key.StartsWith("x-ms-meta-", StringComparison.OrdinalIgnoreCase))
+                .ToDictionary(header => header.Key, header => header.Value, StringComparer.OrdinalIgnoreCase);
+            var blob = new BlobState(bytes, $"\"version-{++_version}\"", virtualLength, metadata, copySource,
+                copySource is null ? null : Guid.NewGuid().ToString());
             _blobs[name] = blob;
             _blocks.Remove(name);
             var headers = BlobHeaders(blob);
             headers["Content-Length"] = "0";
-            headers["x-ms-copy-id"] = Guid.NewGuid().ToString();
-            headers["x-ms-copy-status"] = "success";
+            if (copySource is not null && !synchronous)
+            {
+                headers["x-ms-copy-status"] = "pending";
+            }
             return new(copySource is null ? 201 : 202, Headers: headers);
         }
 
         return Error(400, "UnsupportedFixtureRequest");
+    }
+
+    private HttpTestResponse Lease(HttpTestRequest request, string name, BlobState blob)
+    {
+        var headers = StandardHeaders();
+        headers["ETag"] = blob.ETag;
+        switch (request.Headers["x-ms-lease-action"])
+        {
+            case "acquire":
+                var id = request.Headers.GetValueOrDefault("x-ms-proposed-lease-id") ?? Guid.NewGuid().ToString();
+                if (!_leases.TryAdd(name, id)) { return Error(409, "LeaseAlreadyPresent"); }
+                headers["x-ms-lease-id"] = id;
+                return new(201, Headers: headers);
+            case "release":
+                if (!_leases.TryGetValue(name, out var current) || current != request.Headers["x-ms-lease-id"])
+                {
+                    return Error(409, "LeaseIdMismatchWithLeaseOperation");
+                }
+                _leases.Remove(name);
+                return new(200, Headers: headers);
+            default:
+                return Error(400, "InvalidHeaderValue");
+        }
     }
 
     private HttpTestResponse List(IReadOnlyDictionary<string, string> query)
@@ -204,7 +263,7 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                     "Properties",
                     new XElement("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
                     new XElement("Etag", blob.ETag),
-                    new XElement("Content-Length", blob.Bytes.Length),
+                    new XElement("Content-Length", blob.VirtualLength ?? blob.Bytes.Length),
                     new XElement("Content-Type", "application/octet-stream"),
                     new XElement("BlobType", "BlockBlob")
                 )
@@ -246,10 +305,28 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
     {
         var headers = StandardHeaders();
         headers["ETag"] = blob.ETag;
-        headers["Content-Length"] = blob.Bytes.Length.ToString(CultureInfo.InvariantCulture);
+        headers["Content-Length"] = (blob.VirtualLength ?? blob.Bytes.Length).ToString(CultureInfo.InvariantCulture);
         headers["x-ms-blob-type"] = "BlockBlob";
+        if (blob.CopyId is not null)
+        {
+            headers["x-ms-copy-id"] = blob.CopyId;
+            headers["x-ms-copy-status"] = "success";
+            headers["x-ms-copy-source"] = blob.CopySource!;
+        }
+        if (blob.Metadata is not null)
+        {
+            foreach (var header in blob.Metadata) { headers[header.Key] = header.Value; }
+        }
         return headers;
     }
 
-    private sealed record BlobState(byte[] Bytes, string ETag);
+    private sealed record BlobState
+    (
+        byte[] Bytes,
+        string ETag,
+        long? VirtualLength = null,
+        IReadOnlyDictionary<string, string>? Metadata = null,
+        string? CopySource = null,
+        string? CopyId = null
+    );
 }

@@ -179,11 +179,36 @@ internal sealed class ArchiveHistoryKeyAllocator
         return historicalRootName;
     }
 
+    internal static bool IsHistoryMove(ArchiveLayout layout, string source, string destination)
+    {
+        if (ArchivePathRules.IsInternalObject(source, layout) ||
+            !ArchiveLayout.IsUnderPrefix(source, layout.LivePrefix) ||
+            !ArchiveLayout.IsUnderPrefix(destination, layout.HistPrefix)) { return false; }
+
+        var historicalPath = ArchiveLayout.RemovePrefix(destination, layout.HistPrefix);
+        var separator = historicalPath.IndexOf('/');
+        if (separator <= 0 || separator == historicalPath.Length - 1 ||
+            historicalPath[(separator + 1)..] != ArchiveLayout.RemovePrefix(source, layout.LivePrefix)) { return false; }
+
+        var segment = historicalPath[..separator];
+        var dash = segment.IndexOf('-');
+        if (dash >= 0)
+        {
+            if (!int.TryParse(segment.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture,
+                    out var suffix) || suffix <= 0 || segment[dash + 1] == '0') { return false; }
+            segment = segment[..dash];
+        }
+        return DateTime.TryParseExact(segment, TimestampFormat, CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out _);
+    }
+
+    private const string TimestampFormat = "yyyyMMdd'T'HHmmssFFFFFFF'Z'";
+
     private static string ToHistoricalTimestampSegment(DateTimeOffset historicalTimestamp)
     {
         var historicalTimestampUtc = historicalTimestamp.ToUniversalTime();
         return historicalTimestampUtc.ToString(
-            "yyyyMMdd'T'HHmmssFFFFFFF'Z'",
+            TimestampFormat,
             CultureInfo.InvariantCulture);
     }
 }

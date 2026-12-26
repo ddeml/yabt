@@ -1617,19 +1617,17 @@ The source audit found two production prerequisites at this bandwidth and size:
    need not be uploaded again when equal, but folder scheduling alone does not
    make restart transfer-efficient. The reread can approach the entire completed
    portion of a long initial run.
-2. Azure history moves of blobs larger than 256 MiB fall back to attempting a
-   full download and re-upload. `AzureBlobObjectStore.TryCopyAndDeleteAsync` calls
-   `SyncCopyFromUriAsync`, whose installed SDK and
-   [Copy Blob From URL documentation][nas-copy-blob] impose that limit. Any copy
-   exception selects `MoveByDownloadUploadDeleteAsync` unless caller cancellation
-   has been requested.
-   This transfers the old bytes through the NAS in addition to uploading changed
-   replacement content. The synchronous API's size limit is a predictable cause,
-   not only a hypothetical network failure.
+2. The former synchronous Azure copy path could download and upload the
+   old bytes after any copy failure, including the predictable
+   [256 MiB size limit][nas-copy-blob]. As of 2026-12-26 the provider
+   uses a recoverable server-side copy for large blobs. Loopback tests
+   cover replacement and deletion with virtual 500 GiB objects. Deployment
+   and live acceptance remain outstanding.
 
 The [backup resume design](backup-resume-validation.md) details the proposed
-evidence, migration strategy and offline acceptance criteria. These remedies
-are pending implementation and durable-format approval.
+evidence, migration strategy and offline acceptance criteria. The proposal
+for validating previously committed files still needs implementation and
+durable-format approval.
 
 - Publish bounded archive-side evidence for each completed folder/package,
   binding source fingerprints, actual hashes/lengths, projection identity, and
@@ -1639,11 +1637,9 @@ are pending implementation and durable-format approval.
   local SQLite journal disposable, explicit byte verification authoritative,
   and unrelated cleanup/final manifest publication behind full success. A crash
   before a folder checkpoint may reread that folder, as previously accepted.
-- Use the Azure SDK's server-side copy operation for large history moves, with
-  source ETag and create-only destination conditions. Confirm completion before
-  guarded source deletion; make cancellation, ambiguous completion, and retry
-  safe. Prefer the existing SDK operation abstraction over a custom transfer
-  engine. Arbitrary copy failures should not silently trigger a bulk round trip.
+- Validate the server-side move under the intended deployment identity and
+  access tier. Check conditional creation, copy status, lease acquisition,
+  recovery and guarded deletion before relying on it in production.
 - Keep frequently rewritten locks and other control metadata in Hot storage;
   select stable-payload tiers deliberately through provider/runtime settings.
   YABT currently sets no access tier on uploads or copies. Setting the entire

@@ -102,6 +102,10 @@ internal sealed class HistoryDeduplicator
                     cancellationToken,
                     mutationLock.LockLostToken);
             var operationCancellationToken = operationCancellation?.Token ?? cancellationToken;
+            if (targetStore is IArchiveMoveRecovery recovery)
+            {
+                await recovery.CheckPendingMoveAsync(canResume: null, operationCancellationToken);
+            }
 
             var manifestKey = descriptor.Layout.ToHistoryObjectKey(ArchiveHistoryFileNames.Manifest);
             var invalidationMarkerKey = descriptor.Layout.ToHistoryObjectKey(

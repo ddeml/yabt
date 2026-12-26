@@ -44,8 +44,9 @@ provisioned. Container naming does not select the Azure Archive access tier.
 An account in the same Visual Studio subscription does not change the credit's
 eligibility. Confirm a suitable paid subscription and actual account pricing
 before production.
-Address the documented recovery downloads and large-blob history-move fallback
-before starting any full, potentially months-long initial Azure backup.
+Address the documented recovery downloads and validate server-side history
+moves against the deployed provider before starting a full, potentially
+months-long initial Azure backup.
 
 Richard already owns three Seagate ST20000NTZ01 20 TB IronWolf Pro HDDs for the
 new primary. Three equal drives with single parity provide 40 TB decimal, about
@@ -360,6 +361,22 @@ invalidate prior manifest evidence before mutation, and publish a replacement
 manifest only after success. A rerun reconciles against the current readable
 source, without automatic rollback or a frozen source snapshot. Unrelated
 obsolete entries remain deferred until all desired writes succeed.
+
+Richard accepts a temporary gap at a live path after historization and before
+replacement. Leave the path absent without a visible link or placeholder.
+Preserve the previous version under its timestamp and exact relative path.
+An interrupted run must retain it through cleanup and restart. Reconcile
+intervening occupants before publishing the replacement. Even a matching
+byte comparison cannot certify a run with an active invalidation marker.
+Keep the forced-process-termination test for this boundary.
+
+Stores with outstanding server-side moves implement `IArchiveMoveRecovery`.
+Only a locked mutating backup may resume, after checking the archive binding
+and validating the live/history key pair, before reading the live root.
+Refuse unresolved moves in read-only operations and history maintenance.
+Azure uses create-only copies, checks the original ETag at copy and deletion,
+and leases the confirmed destination version across the conditional delete.
+Never silently fall back to downloading the original for a history move.
 
 Backup location validation is bounded and best effort. Before target
 initialization or locking, the provider rejects known overlap between the

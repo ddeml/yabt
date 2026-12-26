@@ -120,12 +120,14 @@ public sealed class AzureBlobContractTests
     }
 
     [TestMethod]
-    public async Task FailedCopyAndFallbackUploadPreserveSource()
+    [DataRow(501, "NotImplemented")]
+    [DataRow(503, "ServerBusy")]
+    public async Task CopyFailureRetainsSourceWithoutClientDownload(int status, string errorCode)
     {
         await using var fixture = new AzureBlobProtocolFixture();
         fixture.SetContent("source.txt", "original");
-        fixture.Intercept = request => request.Method == "PUT" ?
-            AzureBlobProtocolFixture.Error(503, "ServerBusy") : null;
+        fixture.Intercept = request => request.Headers.ContainsKey("x-ms-copy-source") ?
+            AzureBlobProtocolFixture.Error(status, errorCode) : null;
 
         await Assert.ThrowsExactlyAsync<YabtAzureBlobException>
         (
@@ -134,30 +136,8 @@ public sealed class AzureBlobContractTests
 
         Assert.AreEqual("original", fixture.GetContent("source.txt"));
         Assert.IsNull(fixture.GetContent("destination.txt"));
-        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method == "DELETE"));
-        Assert.HasCount(2, fixture.Server.Requests.Where(request => request.Method == "PUT").ToArray());
-    }
-
-    [TestMethod]
-    public async Task UnsupportedServerSideCopyFallsBackToGuardedStreamingMove()
-    {
-        await using var fixture = new AzureBlobProtocolFixture();
-        fixture.SetContent("source.txt", "original");
-        fixture.Intercept = request => request.Headers.ContainsKey("x-ms-copy-source") ?
-            AzureBlobProtocolFixture.Error(501, "NotImplemented") : null;
-
-        await fixture.Store.MoveAsync("source.txt", "destination.txt");
-
-        Assert.IsNull(fixture.GetContent("source.txt"));
-        Assert.AreEqual("original", fixture.GetContent("destination.txt"));
-        var requests = fixture.Server.Requests;
-        Assert.AreEqual("\"version-1\"", requests.Single(request => request.Method == "GET").Headers["If-Match"]);
-        Assert.AreEqual("\"version-1\"", requests.Single(request => request.Method == "DELETE").Headers["If-Match"]);
-        Assert.AreEqual
-        (
-            "*",
-            requests.Single(request => request.Method == "PUT" && request.Target.Contains("comp=blocklist", StringComparison.Ordinal)).Headers["If-None-Match"]
-        );
+        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method is "GET" or "DELETE"));
+        Assert.AreEqual(1, fixture.Server.Requests.Count(request => request.Method == "PUT"));
     }
 
     [TestMethod]

@@ -151,6 +151,20 @@ marker; the next `deduplicate` run rebuilds the catalog. An invalidation marker
 should remain only when a backup or deduplication transaction was interrupted.
 MVP builds do not search history for metadata left there by older builds.
 
+During replacement the live path may briefly be absent. Its previous version
+remains under `<histPrefix>/<UTC timestamp>[-sequence]/<relative path>`.
+If interrupted, rerun backup against the current source. A file added at
+the same path in the meantime is compared and preserved before replacement.
+An outstanding manifest invalidation marker prevents successful verification
+even when the full byte comparison finds no differences.
+
+Azure history moves copy the old version within the account and delete
+only that version after success. An unfinished large copy can leave
+`.yabt-tmp/azure-pending-move.json`. Keep this file and the history
+destination intact for the next backup. See
+[interrupted history moves](docs/backup-resume-validation.md#interrupted-history-moves)
+for the recovery checks and manual intervention boundary.
+
 Cancellation waits for any started filesystem mutation to finish before
 releasing its archive lock or cleaning its staging files. On slow or stalled
 storage, stopping a command can therefore take time. Preparation remains
@@ -256,8 +270,9 @@ For a new mirror file of at least 8 MiB, Azure Blob backup reads the source once
 and stages one block at a time. It publishes the blob after checking the file
 length, reading through EOF, and computing its content hash. The normal block
 size is 8 MiB and increases for files that would exceed Azure's block count
-limit. Replacing existing files and generating ZIP packages can still require
-file-sized local scratch.
+limit. Replacements of known-length mirror files use the same sizing when
+replaying compared content. Replacing existing files and generating ZIP
+packages can still require file-sized local scratch.
 
 On retry YABT reads the source again, checking each block against uncommitted
 Azure staging by length and a keyed ID bound to its destination, position

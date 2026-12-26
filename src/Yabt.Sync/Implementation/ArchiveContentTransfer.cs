@@ -23,7 +23,8 @@ internal sealed class ArchiveContentTransfer
         string relativePath,
         long expectedLength,
         Func<CancellationToken, Task> invalidateManifest,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ArchiveObjectContent? preparedContent = null
     )
     {
         _logger.ReportObjectReadOperation(relativePath, "backup staged upload");
@@ -31,7 +32,7 @@ internal sealed class ArchiveContentTransfer
         ArchiveObjectContent? source = null;
         try
         {
-            source = await projectedObject.OpenContentAsync(cancellationToken);
+            source = preparedContent ?? await projectedObject.OpenContentAsync(cancellationToken);
             using var hashing = new ContentHashingReadStream(source.Content);
             ArchiveChangeManifestEntry? entry = null;
             await targetStore.UploadStagedAsync
@@ -47,7 +48,7 @@ internal sealed class ArchiveContentTransfer
                     entry = CreateManifestEntry(relativePath, projectedObject, expectedLength, hashing.CompleteHash());
                     var finishedSource = source;
                     source = null;
-                    await finishedSource.DisposeAsync();
+                    if (preparedContent is null) { await finishedSource.DisposeAsync(); }
                     await invalidateManifest(commitToken);
                 },
                 cancellationToken
@@ -60,7 +61,7 @@ internal sealed class ArchiveContentTransfer
         }
         finally
         {
-            if (source is not null) { await source.DisposeAsync(); }
+            if (source is not null && preparedContent is null) { await source.DisposeAsync(); }
         }
     }
 
@@ -75,6 +76,20 @@ internal sealed class ArchiveContentTransfer
     )
     {
         _logger.LogTrace(nameof(UploadProjectedObjectAsync));
+
+        // After historization the live key is absent. Use the same adaptive
+        // block sizing as a new mirror file, replaying the compared bytes
+        // exactly once. The caller owns the replay and invalidated the manifest.
+        if (preparedContent is not null && projectedObject.IsDirectSourceFile &&
+            projectedObject.Projection is null && targetStore is IStagedObjectStore staged &&
+            projectedObject.ContentLength is long length && length >= staged.MinimumStagedUploadLength)
+        {
+            return await UploadStagedProjectedObjectAsync
+            (
+                staged, targetLayout, projectedObject, relativePath, length,
+                static _ => Task.CompletedTask, cancellationToken, preparedContent
+            );
+        }
 
         var targetKey = targetLayout.ToLiveObjectKey(relativePath);
         ArchiveObjectContent? openedContent = null;

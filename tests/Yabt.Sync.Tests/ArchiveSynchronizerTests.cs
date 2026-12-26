@@ -4490,7 +4490,9 @@ public sealed class ArchiveSynchronizerTests
             new SyncRunRequest(sourceRoot)));
         var byteForByteResult = await synchronizer.VerifyAsync(
             new SyncRunRequest(sourceRoot, ByteForByte: true));
-        Assert.IsTrue(byteForByteResult.Completed);
+        Assert.IsFalse(byteForByteResult.Completed);
+        Assert.AreEqual(1, byteForByteResult.UnchangedCount);
+        StringAssert.Contains(byteForByteResult.Message, "unfinished backup");
 
         guardedTargetStore.RejectConditionalDeleteKey = null;
         var recoveryResult = await synchronizer.SyncAsync(new SyncRunRequest(sourceRoot));

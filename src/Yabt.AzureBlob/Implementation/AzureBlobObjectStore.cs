@@ -6,7 +6,6 @@ using Azure.Storage;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
-using Azure.Storage.Sas;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -24,7 +23,7 @@ internal sealed class AzureBlobObjectStore
     TimeProvider _timeProvider,
     ITemporaryContentFactory _temporaryContentFactory,
     IConfiguration? _configuration = null
-) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity, IStagedObjectStore
+) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity, IStagedObjectStore, IArchiveMoveRecovery
 {
     private readonly object _contextLock = new();
     private AzureBlobObjectStoreContext? _context;
@@ -470,7 +469,7 @@ internal sealed class AzureBlobObjectStore
                 cancellationToken
             );
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new YabtAzureBlobException(
                 $"Move failed for Azure Blob object '{normalizedSource}' to '{normalizedDestination}'.",
@@ -565,7 +564,7 @@ internal sealed class AzureBlobObjectStore
                 await MoveAsync(context, move.Source, move.Destination, cancellationToken);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new YabtAzureBlobException(
                 $"Move failed for Azure Blob folder '{normalizedSourcePrefix}' to '{normalizedDestinationPrefix}'.",
@@ -584,35 +583,26 @@ internal sealed class AzureBlobObjectStore
         _logger.LogTrace(nameof(MoveAsync));
         _logger.LogAzureBlobObjectMove(source, destination);
 
-        var sourceBlob = GetBlobClient(context, source);
-        var destinationBlob = GetBlobClient(context, destination);
-        var properties = await sourceBlob.GetPropertiesAsync(cancellationToken: cancellationToken);
-        var sourceConditions = new BlobRequestConditions
-        {
-            IfMatch = properties.Value.ETag,
-        };
+        await new AzureHistoryCopy(context, _containerClientFactory, _timeProvider, _logger)
+            .MoveAsync(source, destination, cancellationToken);
+    }
 
-        if (await TryCopyAndDeleteAsync
-            (
-                sourceBlob,
-                destinationBlob,
-                properties.Value,
-                sourceConditions,
-                cancellationToken
-            ))
+    public async Task CheckPendingMoveAsync
+    (
+        Func<string, string, bool>? canResume,
+        CancellationToken cancellationToken = default
+    )
+    {
+        _logger.LogTrace(nameof(CheckPendingMoveAsync));
+        try
         {
-            return;
+            await new AzureHistoryCopy(GetContext(), _containerClientFactory, _timeProvider, _logger)
+                .CheckPendingAsync(canResume, cancellationToken);
         }
-
-        await MoveByDownloadUploadDeleteAsync
-        (
-            sourceBlob,
-            destinationBlob,
-            properties.Value,
-            sourceConditions,
-            context.UploadTransferOptions,
-            cancellationToken
-        );
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new YabtAzureBlobException("Could not reconcile an interrupted Azure history move.", ex);
+        }
     }
 
     private async Task<bool> ExistsAsync
@@ -631,45 +621,6 @@ internal sealed class AzureBlobObjectStore
         return response.Value;
     }
 
-    private async Task<bool> TryCopyAndDeleteAsync
-    (
-        BlobClient sourceBlob,
-        BlobClient destinationBlob,
-        BlobProperties properties,
-        BlobRequestConditions sourceConditions,
-        CancellationToken cancellationToken
-    )
-    {
-        _logger.LogTrace(nameof(TryCopyAndDeleteAsync));
-
-        try
-        {
-            var sourceUri = GetCopySourceUri(sourceBlob);
-            await destinationBlob.SyncCopyFromUriAsync(
-                sourceUri,
-                new BlobCopyFromUriOptions
-                {
-                    Metadata = ToMetadataDictionary(properties),
-                    SourceConditions = sourceConditions,
-                    DestinationConditions = CreateDestinationCreateConditions(),
-                },
-                cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            if (cancellationToken.IsCancellationRequested) { throw; }
-            _logger.LogFallingBackToDownloadedAzureBlobMove(ex, sourceBlob.Name, destinationBlob.Name);
-            return false;
-        }
-
-        await sourceBlob.DeleteAsync(
-            DeleteSnapshotsOption.IncludeSnapshots,
-            sourceConditions,
-            cancellationToken);
-
-        return true;
-    }
-
     private static async Task<(string ContentHash, ETag ETag)> ReadCurrentHashAndETagAsync
     (
         BlobClient blob,
@@ -684,66 +635,6 @@ internal sealed class AzureBlobObjectStore
                 cancellationToken);
             return (contentHash, download.Value.Details.ETag);
         }
-    }
-
-    private static async Task MoveByDownloadUploadDeleteAsync
-    (
-        BlobClient sourceBlob,
-        BlobClient destinationBlob,
-        BlobProperties properties,
-        BlobRequestConditions sourceConditions,
-        StorageTransferOptions uploadTransferOptions,
-        CancellationToken cancellationToken
-    )
-    {
-        var destinationConditions = CreateDestinationCreateConditions();
-        var download = await sourceBlob.DownloadStreamingAsync(
-            new BlobDownloadOptions
-            {
-                Conditions = sourceConditions,
-            },
-            cancellationToken);
-
-        await using (download.Value.Content)
-        {
-            await destinationBlob.UploadAsync(
-                download.Value.Content,
-                new BlobUploadOptions
-                {
-                    Conditions = destinationConditions,
-                    HttpHeaders = ToBlobHttpHeaders(properties),
-                    Metadata = ToMetadataDictionary(properties),
-                    TransferOptions = uploadTransferOptions,
-                },
-                cancellationToken);
-        }
-
-        await sourceBlob.DeleteAsync(
-            DeleteSnapshotsOption.IncludeSnapshots,
-            sourceConditions,
-            cancellationToken);
-    }
-
-    private Uri GetCopySourceUri(BlobClient sourceBlob)
-    {
-        return sourceBlob.CanGenerateSasUri ?
-            sourceBlob.GenerateSasUri(BlobSasPermissions.Read, _timeProvider.GetUtcNow().AddMinutes(10)) :
-            sourceBlob.Uri;
-    }
-
-    private static BlobRequestConditions CreateDestinationCreateConditions()
-    {
-        return new()
-        {
-            IfNoneMatch = ETag.All,
-        };
-    }
-
-    private static Dictionary<string, string>? ToMetadataDictionary(BlobProperties properties)
-    {
-        return properties.Metadata.Count == 0 ?
-            null :
-            new Dictionary<string, string>(properties.Metadata, StringComparer.Ordinal);
     }
 
     private BlobClient GetBlobClient
@@ -899,15 +790,4 @@ internal sealed class AzureBlobObjectStore
             .Replace('/', '_');
         return $"md5:{encodedHash}";
     }
-
-    private static BlobHttpHeaders ToBlobHttpHeaders(BlobProperties properties) =>
-        new()
-        {
-            CacheControl = properties.CacheControl,
-            ContentDisposition = properties.ContentDisposition,
-            ContentEncoding = properties.ContentEncoding,
-            ContentHash = properties.ContentHash,
-            ContentLanguage = properties.ContentLanguage,
-            ContentType = properties.ContentType,
-        };
 }

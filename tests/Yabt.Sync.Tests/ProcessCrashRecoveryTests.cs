@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Yabt.Core.Models;
 using Yabt.Sync.Tests.Implementation;
 
 namespace Yabt.Sync.Tests;
@@ -7,6 +9,48 @@ namespace Yabt.Sync.Tests;
 [TestClass]
 public sealed class ProcessCrashRecoveryTests
 {
+    [TestMethod]
+    public async Task CrashAfterHistoryMoveRejectsIncompleteArchiveAndPreservesAnInterveningWrite()
+    {
+        const string scenario = "backup-history";
+        const string payload = BackupCrashRecoveryScenario.PayloadPath;
+        const string otherWriter = "a different writer filled the live path during downtime";
+        using var fixture = await CrashRecoveryFixture.CreateAsync();
+        var token = Guid.NewGuid().ToString("N");
+        await File.WriteAllTextAsync(Path.Combine(fixture.RootPath, "worker-token"), token);
+        await BackupCrashRecoveryScenario.PrepareAsync(fixture, scenario);
+        await CrashRecoveryProcess.KillAtGateAsync(fixture, scenario, token);
+
+        BackupCrashRecoveryScenario.AssertInterrupted(fixture, scenario);
+        var originalPath = HistoricalOccurrences().Single();
+        var original = await File.ReadAllBytesAsync(originalPath);
+        await using (var services = fixture.CreateServices())
+        {
+            var synchronizer = services.GetRequiredService<IArchiveSynchronizer>();
+            await Assert.ThrowsExactlyAsync<YabtSyncException>(() => synchronizer.VerifyAsync(new(fixture.SourceRoot)));
+            var full = await synchronizer.VerifyAsync(new(fixture.SourceRoot, ByteForByte: true));
+            Assert.IsFalse(full.Completed, "The replacement is absent from the live tree.");
+            Assert.AreEqual(1, full.NewCount);
+            Assert.AreEqual(1, full.ExtraCount, "Unrelated cleanup must wait for successful replacement.");
+            await Assert.ThrowsExactlyAsync<YabtSyncException>(() => fixture.RestoreAsync());
+        }
+        BackupCrashRecoveryScenario.AssertInterrupted(fixture, scenario);
+
+        // The interrupted process is gone. Recovery must rediscover the current
+        // destination and preserve the new occupant before writing the source.
+        await File.WriteAllTextAsync(CrashRecoveryFixture.PathFor(fixture.ArchiveRoot, payload), otherWriter);
+        await CrashRecoveryProcess.ResumeAsync(fixture, scenario, token);
+        await BackupCrashRecoveryScenario.AssertRecoveredAsync(fixture, scenario);
+        CollectionAssert.AreEqual(original, await File.ReadAllBytesAsync(originalPath));
+        var laterPath = HistoricalOccurrences().Single(path => path != originalPath);
+        Assert.AreEqual(otherWriter, await File.ReadAllTextAsync(laterPath));
+
+        IEnumerable<string> HistoricalOccurrences() =>
+            Directory.EnumerateDirectories(Path.Combine(fixture.ArchiveRoot, ArchiveLayout.Default.HistPrefix))
+                .Select(root => CrashRecoveryFixture.PathFor(root, payload))
+                .Where(File.Exists);
+    }
+
     [TestMethod]
     [DataRow("backup-history")]
     [DataRow("backup-commit")]
@@ -41,6 +85,16 @@ public sealed class ProcessCrashRecoveryTests
         if (backup)
         {
             BackupCrashRecoveryScenario.AssertInterrupted(fixture, scenario);
+            if (scenario == "backup-finalization")
+            {
+                await using var services = fixture.CreateServices();
+                var synchronizer = services.GetRequiredService<IArchiveSynchronizer>();
+                var check = await synchronizer.VerifyAsync(new(fixture.SourceRoot, ByteForByte: true));
+                Assert.AreEqual(0, check.NewCount + check.ChangedCount + check.ExtraCount);
+                Assert.IsTrue(check.UnchangedCount > 0);
+                Assert.IsFalse(check.Completed, "Matching payloads cannot certify an interrupted manifest publication.");
+                StringAssert.Contains(check.Message, "unfinished backup");
+            }
             await BackupCrashRecoveryScenario.ChangeDuringDowntimeAsync(fixture, scenario);
         }
         else { RestoreCrashRecoveryScenario.AssertInterrupted(fixture, scenario); }

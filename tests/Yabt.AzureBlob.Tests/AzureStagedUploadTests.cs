@@ -14,6 +14,20 @@ public sealed class AzureStagedUploadTests
     private static readonly Dictionary<string, string> Metadata = new() { ["origin"] = "test" };
 
     [TestMethod]
+    public async Task FiveHundredGiBUsesAtMostOneServiceBlockList()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        var blob = fixture.Store.GetContext().ContainerClient.GetBlockBlobClient($"scope/{Key}");
+        const long length = 500L * 1024 * 1024 * 1024;
+        const long originalSize = AzureStagedUpload.DefaultBlockSize;
+        Assert.IsTrue(length / originalSize > blob.BlockBlobMaxBlocks);
+        var size = AzureStagedUpload.GetBlockSize(blob, length, originalSize);
+        Assert.IsTrue(1 + (length - 1) / size <= blob.BlockBlobMaxBlocks);
+        Assert.IsTrue(1 + (length - 1) / (size - 1) > blob.BlockBlobMaxBlocks);
+        Assert.AreEqual(0, fixture.Server.Requests.Count);
+    }
+
+    [TestMethod]
     public async Task StagesBoundedBlocksBeforeEofAndOnlyPublishesAfterValidation()
     {
         const string payload = "0123456789";

@@ -139,13 +139,6 @@ internal sealed class ArchiveBackupOperation
 
         var targetFolders = new Dictionary<string, TargetFolderState>(StringComparer.Ordinal);
         var absentTargetFolders = new HashSet<string>(StringComparer.Ordinal);
-        await _targetReconciler.LoadTargetFolderStateAsync(
-            context.TargetStore,
-            context.TargetDescriptor.Layout,
-            targetFolders,
-            string.Empty,
-            cancellationToken);
-
         var projectionRequest = _contexts.CreateProjectionRequest(context);
         await using var projectionSourceLifetime = (IAsyncDisposable)projectionRequest.SourceStore;
         await using var projectedObjects = context.FormatHandler.ProjectBackupAsync(
@@ -234,6 +227,28 @@ internal sealed class ArchiveBackupOperation
                 rootDescriptorNeedsWrite = true;
             }
         }
+
+        if (context.TargetStore is IArchiveMoveRecovery recovery)
+        {
+            await recovery.CheckPendingMoveAsync
+            (
+                writeChanges && previousChangeManifest is null ?
+                    (source, destination) => ArchiveHistoryKeyAllocator.IsHistoryMove(
+                        context.TargetDescriptor.Layout, source, destination) :
+                    null,
+                cancellationToken
+            );
+        }
+
+        // A resumed move can have removed a live root object.
+        await _targetReconciler.LoadTargetFolderStateAsync
+        (
+            context.TargetStore,
+            context.TargetDescriptor.Layout,
+            targetFolders,
+            string.Empty,
+            cancellationToken
+        );
 
         if (rootDescriptorNeedsWrite && !writeChanges)
         {
@@ -984,12 +999,18 @@ internal sealed class ArchiveBackupOperation
             summary.ExtraCount,
             summary.UnchangedCount);
 
+        var incompletePublication = verifyOnly && changeManifestLoad.InvalidationMarkerExists;
         var completed = !verifyOnly ||
+            !incompletePublication &&
             summary.NewCount == 0 &&
             summary.ChangedCount == 0 &&
             summary.ExtraCount == 0 &&
             !rootDescriptorNeedsWrite;
-        var message = verifyOnly && rootDescriptorNeedsWrite ?
+        var message = incompletePublication ?
+            $"Archive verification found an unfinished backup. Compared {summary.UnchangedCount} unchanged " +
+                $"object(s), {summary.NewCount} missing, {summary.ChangedCount} changed and {summary.ExtraCount} extra. " +
+                "Run backup again to complete manifest publication." :
+            verifyOnly && rootDescriptorNeedsWrite ?
             $"Archive {operationName} did not verify, although " +
                 $"{summary.UnchangedCount} live object(s) appear unchanged." :
             BuildSummaryMessage(

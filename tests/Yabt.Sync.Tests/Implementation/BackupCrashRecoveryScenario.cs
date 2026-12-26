@@ -8,7 +8,7 @@ namespace Yabt.Sync.Tests.Implementation;
 
 internal static class BackupCrashRecoveryScenario
 {
-    private const string PayloadPath = "branch/item.txt";
+    internal const string PayloadPath = "branch/item.txt";
     private const string OriginalPayload = "original archived payload";
     private const string ChangedPayload = "replacement committed by the interrupted backup";
     private const string DowntimePayload = "source changed again while the backup process was absent";

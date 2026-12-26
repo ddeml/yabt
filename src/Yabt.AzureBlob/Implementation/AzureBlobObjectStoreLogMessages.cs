@@ -108,16 +108,4 @@ internal static partial class AzureBlobObjectStoreLogMessages
         this ILogger logger,
         string objectKey
     );
-
-    [LoggerMessage(
-        EventId = YabtEventIds.FallingBackToDownloadedAzureBlobMove,
-        Level = LogLevel.Debug,
-        Message = "Falling back to downloaded Azure Blob move from {SourceBlobName} to {DestinationBlobName}.")]
-    public static partial void LogFallingBackToDownloadedAzureBlobMove
-    (
-        this ILogger logger,
-        Exception exception,
-        string sourceBlobName,
-        string destinationBlobName
-    );
 }

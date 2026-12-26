@@ -59,6 +59,10 @@ internal sealed class ArchiveRestoreOperation
             restoreTarget,
             context.ArchiveStore);
 
+        if (context.ArchiveStore is IArchiveMoveRecovery recovery)
+        {
+            await recovery.CheckPendingMoveAsync(canResume: null, cancellationToken);
+        }
         using var changeManifestLoad = await _manifests.ReadChangeManifestAsync(
             context.ArchiveStore,
             recoverInvalidManifest: false,

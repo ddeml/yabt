@@ -85,6 +85,7 @@ public sealed class ScriptedHttpServer : IAsyncDisposable
             {
                 responseHeaders[header.Key] = header.Value;
             }
+            if (response.OmitContentLength) { responseHeaders.Remove("Content-Length"); }
 
             var responseHead = $"HTTP/1.1 {response.StatusCode} Test response\r\n" +
                 string.Join("", responseHeaders.Select(header => $"{header.Key}: {header.Value}\r\n")) +

@@ -1,7 +1,8 @@
 # Backup resume without repeated archive downloads
 
-Design proposal, 2026-12-19. This describes the next implementation. It does
-not change the archive format or enable recovery of existing jobs by itself.
+Design proposal, 2026-12-19, updated 2026-12-26. The server-side Azure
+history move is implemented and tested locally. Evidence for avoiding
+repeated comparisons of committed files remains a separate proposal.
 
 ## What goes wrong today
 
@@ -22,9 +23,9 @@ between a file we have already committed and an unknown file of the same size.
    EOF. The Azure provider calls `DownloadStreamingAsync`. Repeating this
    after every interruption can transfer the completed prefix repeatedly.
 
-There is a separate risk in `AzureBlobObjectStore.TryCopyAndDeleteAsync`.
-Failed synchronous history copies can trigger a full download and upload.
-Measure this path independently from comparisons and metadata reads.
+Earlier versions could also download and upload the old payload when a
+synchronous Azure history copy failed. The new history path removes that
+fallback. It does not prevent reads during comparison or verification.
 
 ## Capture successful writes
 
@@ -139,7 +140,7 @@ digests. Compare those with the fresh source and recheck target versions
 before accepting evidence. Account for compute, reads, tier retrieval and
 network costs first. There is no general zero-read migration.
 
-Track archive payload reads separately for comparison, history fallback,
+Track archive payload reads separately for comparison, history moves,
 restore and explicit verification. Also track source reads, metadata,
 requests and retries. For unattended recovery, require an explicit budget
 for unproven payload reads. Use a separate durable allowance tied to the
@@ -149,10 +150,62 @@ grant fresh capacity after a crash. Stop safely before exceeding it. Report
 unresolved work without publishing success. This limits requested payload
 bytes, not the monetary bill for all services.
 
-Replace the broad history fallback with a [server-side copy][copy] guarded
-by source version and create-only destination. Reconcile ambiguous results
-by copy ID and destination state. Confirm success before conditionally
-deleting the original. Never switch silently to client-side transfer.
+## Interrupted history moves
+
+On 26 December 2026 Richard accepted a temporary gap at the live path.
+The old version must remain accessible at the exact relative path under
+the command's fresh history timestamp, including any numeric suffix.
+Replacement publishes the new file directly. Deletion leaves live absent.
+Neither operation creates a visible placeholder. A rerun reconciles the
+current source and preserves a different intervening live occupant in a
+new history occurrence. It does not roll back automatically.
+
+The Azure provider uses synchronous copy up to 256 MiB and the SDK's
+[server-side asynchronous copy][copy] for larger blobs. Both bind the
+original ETag, require a new destination and retain the original unless
+the service confirms success. A lease protects the confirmed history
+ETag while the provider conditionally deletes only the original version.
+An ambiguous delete leaves the finite lease to expire. This is not a
+cross-blob transaction. The archive lock and exclusion of external writers
+remain necessary. Azure can charge for internal copies and operations.
+
+For a large copy the provider first saves one bounded, checksummed intent
+at `.yabt-tmp/azure-pending-move.json`. It includes the two keys, original
+ETag, length, nonce and, once known, copy ID. A destination metadata stamp
+binds the intent before the first request. No source authorization is
+persisted. Only a locked backup can continue the move, after checking the
+layout and before listing live. Restore, verify and deduplication refuse an
+unresolved move.
+
+- If the start response was lost, match the destination stamp and source
+  URI before accepting its copy ID. With no visible destination, retry
+  the same create-only request only for the unchanged original.
+- Poll the matching copy for up to 30 minutes per attempt. Cancellation
+  leaves it recoverable. Require success and the expected length. If the
+  original has disappeared or been replaced, leave live untouched and
+  retire only the verified move record.
+- A retry may remove an owned, explicitly zero-length failed or aborted
+  copy under its ETag while the original is intact. Never clean up an
+  unknown destination. For a damaged record, conflicting identity or
+  ambiguous result, preserve the evidence and inspect both versions
+  before further action. A checksum detects corruption, not forgery.
+
+### Local acceptance
+
+- `CrashAfterHistoryMoveRejectsIncompleteArchiveAndPreservesAnInterveningWrite`
+  kills the worker between move and replacement. It locates the old bytes,
+  checks that cleanup waits, rejects incomplete restore and verification,
+  writes a competing version and resumes in a fresh process. Both history
+  occurrences must survive, followed by successful verification and restore.
+- `FreshProcessRecoversAfterForcedTermination` also stops after the final
+  payload commit. A full comparison reports matching bytes but cannot
+  certify completion while the invalidation marker remains.
+- `AzureHistoryCopyTests` runs the real SDK against a loopback fixture
+  with virtual 500 GiB payloads. Replacement and deletion must preserve
+  separate versions without client payload transfer. Tests interrupt
+  dispatch, polling, source deletion and marker cleanup, inject competing
+  writes and reject incomplete proof. These tests do not establish live
+  Azure authorization, latency or cost.
 
 ## Implementation and offline acceptance
 

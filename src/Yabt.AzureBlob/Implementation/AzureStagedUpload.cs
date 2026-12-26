@@ -10,6 +10,20 @@ internal static class AzureStagedUpload
 {
     internal const int DefaultBlockSize = 8 * 1024 * 1024;
 
+    internal static long GetBlockSize(BlockBlobClient blob, long expectedLength, long blockSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockSize);
+        // Use the smallest larger block that fits this stream in the service's block list.
+        var minimumBlockSize = expectedLength == 0 ? 0 : 1 + (expectedLength - 1) / blob.BlockBlobMaxBlocks;
+        blockSize = Math.Max(blockSize, minimumBlockSize);
+        if (blockSize > blob.BlockBlobMaxStageBlockLongBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(expectedLength), "Object exceeds Azure's block blob size limit.");
+        }
+        return blockSize;
+    }
+
     internal static async Task UploadAsync
     (
         BlockBlobClient blob,
@@ -24,15 +38,7 @@ internal static class AzureStagedUpload
         string? progressDirectory = null
     )
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockSize);
-        // Use the smallest larger block that fits this stream in the service's block list.
-        var minimumBlockSize = expectedLength == 0 ? 0 : 1 + (expectedLength - 1) / blob.BlockBlobMaxBlocks;
-        blockSize = Math.Max(blockSize, minimumBlockSize);
-        if (blockSize > blob.BlockBlobMaxStageBlockLongBytes)
-        {
-            throw new ArgumentOutOfRangeException(nameof(expectedLength), "Object exceeds Azure's block blob size limit.");
-        }
+        blockSize = GetBlockSize(blob, expectedLength, blockSize);
 
         cancellationToken.ThrowIfCancellationRequested();
         var ownerKey = await AzureBlockIdentity.LoadOwnerKeyAsync

@@ -8,6 +8,18 @@ internal sealed class AzureBlobContainerClientFactory(TokenCredential credential
 {
     private readonly TokenCredential _credential = Check.NotNull(credential);
 
+    internal async Task<Azure.HttpAuthorization> GetSourceAuthorizationAsync
+    (
+        CancellationToken cancellationToken
+    )
+    {
+        var token = await _credential.GetTokenAsync
+        (
+            new TokenRequestContext(["https://storage.azure.com/.default"]), cancellationToken
+        );
+        return new("Bearer", token.Token);
+    }
+
     public BlobContainerClient Create(AzureBlobObjectStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

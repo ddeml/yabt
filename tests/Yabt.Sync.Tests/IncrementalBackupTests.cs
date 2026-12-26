@@ -9,6 +9,7 @@ using Yabt.Core;
 using Yabt.Core.Abstractions;
 using Yabt.Core.Models;
 using Yabt.Metadata;
+using Yabt.Sync.Implementation;
 using Yabt.Tests;
 
 namespace Yabt.Sync.Tests;
@@ -16,6 +17,21 @@ namespace Yabt.Sync.Tests;
 [TestClass]
 public sealed class IncrementalBackupTests
 {
+    [TestMethod]
+    [DataRow("file", "20261226T144500Z/file", true)]
+    [DataRow("folder/item", "20261226T1445001234567Z-2/folder/item", true)]
+    [DataRow("file", "20261226T144500Z-0/file", false)]
+    [DataRow("file", "20261326T144500Z/file", false)]
+    [DataRow("file", "20261226T144500Z/File", false)]
+    [DataRow(".yabt-root.json", "20261226T144500Z/.yabt-root.json", false)]
+    [DataRow(".yabt-tmp/file", "20261226T144500Z/.yabt-tmp/file", false)]
+    [DataRow(".yabt-hist/file", "20261226T144500Z/.yabt-hist/file", false)]
+    public void RecoveryRequiresMatchingLiveAndHistoryKeys(string source, string history, bool expected)
+    {
+        var layout = ArchiveLayout.Default;
+        Assert.AreEqual(expected, ArchiveHistoryKeyAllocator.IsHistoryMove(layout, source, layout.ToHistoryObjectKey(history)));
+    }
+
     [TestMethod]
     public async Task NewMirrorFileStreamsOnceAndPublishesTheHashWithoutReplay()
     {
@@ -38,6 +54,26 @@ public sealed class IncrementalBackupTests
         Assert.IsTrue(replacement.Completed, replacement.Message);
         Assert.AreEqual(1, replacement.ChangedCount);
         Assert.IsTrue(fixture.Replays.Created > 0);
+        Assert.AreEqual(2, fixture.Source.OpenedKeys.Count(key => key == "first.txt"));
+        Assert.AreEqual(2, fixture.Staging!.Uploads);
+        Assert.AreEqual("replacement content", fixture.ReadTarget("first.txt"));
+        using var updated = await fixture.ReadManifestAsync();
+        Assert.AreEqual(ArchiveHash.Compute("replacement content"u8), updated.Entries.Single().ContentHash);
+    }
+
+    [TestMethod]
+    public async Task ResumedHistoryMovePrecedesTheFirstLiveRootListing()
+    {
+        using var fixture = new BackupFixture(withStaging: true);
+        await fixture.WriteSourceAsync("first.txt", "replacement");
+        await fixture.WriteTargetAsync("first.txt", "old");
+        var staging = fixture.Staging!;
+        staging.ResumeMove = token => fixture.Target.MoveAsync("first.txt", ".yabt-hist/prior/first.txt", token);
+        var result = await fixture.BackupAsync();
+        Assert.IsTrue(result.Completed, result.Message);
+        Assert.AreEqual(1, result.NewCount);
+        Assert.AreEqual("old", fixture.ReadTarget(".yabt-hist/prior/first.txt"));
+        Assert.AreEqual("replacement", fixture.ReadTarget("first.txt"));
     }
 
     [TestMethod]
@@ -358,9 +394,10 @@ public sealed class IncrementalBackupTests
                 }));
             }
             services.AddSingleton<IArchiveLocationResolver>(new TestLocationResolver(Source));
+            Staging = withStaging ? new StagedTarget(Target) : null;
             services.AddSingleton<IBackupRootStoreResolver>
             (
-                new TestStoreResolver(withStaging ? new StagedTarget(Target) : withProgress ? new IdentifiedTarget(Target) : Target)
+                new TestStoreResolver(Staging is not null ? Staging : withProgress ? new IdentifiedTarget(Target) : Target)
             );
             services.AddSingleton<IRestoreDestinationFactory>(Replays);
             _services = services.BuildServiceProvider();
@@ -369,6 +406,8 @@ public sealed class IncrementalBackupTests
         public ObservedSource Source { get; } = new();
 
         public MemoryObjectStore Target { get; } = new();
+
+        public StagedTarget? Staging { get; }
 
         public ReplayFactory Replays { get; } = new();
 
@@ -385,6 +424,8 @@ public sealed class IncrementalBackupTests
             _services.GetRequiredService<IArchiveSynchronizer>().BackupAsync(new("source", DryRun: dryRun), cancellationToken);
 
         public Task WriteSourceAsync(string key, string content) => WriteAsync(Source.Contents, key, content);
+
+        public Task WriteTargetAsync(string key, string content) => WriteAsync(Target, key, content);
 
         public async Task ReplaceSourceAsync(string key, string content)
         {
@@ -606,9 +647,15 @@ public sealed class IncrementalBackupTests
             Position == 0 ? base.ReadAsync(buffer, cancellationToken) : throw new IOException("Source read interrupted.");
     }
 
-    private sealed class StagedTarget(MemoryObjectStore inner) : IdentifiedTarget(inner), IStagedObjectStore
+    private sealed class StagedTarget(MemoryObjectStore inner) :
+        IdentifiedTarget(inner), IStagedObjectStore, IArchiveMoveRecovery
     {
         public long MinimumStagedUploadLength => 1;
+        public int Uploads { get; private set; }
+        public Func<CancellationToken, Task>? ResumeMove { get; set; }
+
+        public Task CheckPendingMoveAsync(Func<string, string, bool>? canResume, CancellationToken cancellationToken) =>
+            canResume is not null && ResumeMove is not null ? ResumeMove(cancellationToken) : Task.CompletedTask;
 
         public async Task UploadStagedAsync
         (
@@ -616,6 +663,7 @@ public sealed class IncrementalBackupTests
             Func<CancellationToken, Task> beforeCommit, CancellationToken cancellationToken = default
         )
         {
+            Uploads++;
             using var staged = new MemoryStream();
             await content.CopyToAsync(staged, cancellationToken);
             Assert.AreEqual(expectedLength, staged.Length);
