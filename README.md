@@ -256,8 +256,27 @@ For a new mirror file of at least 8 MiB, Azure Blob backup reads the source once
 and stages one block at a time. It publishes the blob after checking the file
 length, reading through EOF, and computing its content hash. The normal block
 size is 8 MiB and increases for files that would exceed Azure's block count
-limit. An interrupted file starts again on the next backup. Replacing existing
-files and generating ZIP packages can still require file-sized local scratch.
+limit. Replacing existing files and generating ZIP packages can still require
+file-sized local scratch.
+
+On retry YABT reads the source again, checking each block against uncommitted
+Azure staging by length and a keyed ID bound to its destination, position
+and SHA-256 digest. Matching blocks require no retransmission. The private
+per-user progress folder (`Sync:ProgressDirectory`) holds
+`azure-block-owner-v1.key` even when scheduling progress is disabled.
+It grants no Azure access. Losing it
+does not affect committed files, but previously staged blocks can no longer
+be recognized. Keep this folder outside the source and archive.
+
+Azure discards omitted blocks on commit. YABT refuses unrecognized staging
+(including old upload IDs) and checks again before create-only publication.
+If staging is foreign or the uncommitted block quota is exhausted, check
+for another writer and allow abandoned blocks to expire. Do not clear the
+blob to recover space. As with other mutations, keep external writers out
+of the archive. Azure has no conditional lock on an uncommitted block list.
+A writer that deliberately overwrites someone else's block under the same
+ID and length cannot be detected from this list. These retry safeguards
+apply to staged uploads only.
 
 Replayable generated content can use memory up to 8 MiB per buffer, sharing a
 64 MiB allocated-capacity budget across the host. It spills to private temporary

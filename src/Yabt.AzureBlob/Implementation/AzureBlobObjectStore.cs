@@ -7,6 +7,7 @@ using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Azure.Storage.Sas;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Yabt.Common;
@@ -21,7 +22,8 @@ internal sealed class AzureBlobObjectStore
     AzureBlobContainerClientFactory _containerClientFactory,
     ILogger<AzureBlobObjectStore> _logger,
     TimeProvider _timeProvider,
-    ITemporaryContentFactory _temporaryContentFactory
+    ITemporaryContentFactory _temporaryContentFactory,
+    IConfiguration? _configuration = null
 ) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity, IStagedObjectStore
 {
     private readonly object _contextLock = new();
@@ -49,7 +51,8 @@ internal sealed class AzureBlobObjectStore
             await AzureStagedUpload.UploadAsync
             (
                 blob, content, expectedLength, contentType, metadata, beforeCommit,
-                _temporaryContentFactory, AzureStagedUpload.DefaultBlockSize, cancellationToken
+                _temporaryContentFactory, AzureStagedUpload.DefaultBlockSize, cancellationToken,
+                _configuration?["Sync:ProgressDirectory"]
             );
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

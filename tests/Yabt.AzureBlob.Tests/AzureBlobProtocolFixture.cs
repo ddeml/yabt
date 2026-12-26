@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Xml.Linq;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Yabt.AzureBlob.Implementation;
 using Yabt.Tests;
@@ -14,7 +15,7 @@ namespace Yabt.AzureBlob.Tests;
 internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
 {
     private readonly Dictionary<string, BlobState> _blobs = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string Name, string Block), byte[]> _blocks = new();
+    private readonly Dictionary<string, Dictionary<string, byte[]>> _blocks = new(StringComparer.Ordinal);
     private long _version;
 
     public AzureBlobProtocolFixture()
@@ -35,21 +36,37 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             new AzureBlobContainerClientFactory(new TestTokenCredential()),
             NullLogger<AzureBlobObjectStore>.Instance,
             TimeProvider.System,
-            AzureTestServices.TemporaryContent
+            AzureTestServices.TemporaryContent,
+            new ConfigurationBuilder().AddInMemoryCollection
+            (
+                new Dictionary<string, string?> { ["Sync:ProgressDirectory"] = ProgressDirectory.FullName }
+            ).Build()
         );
     }
 
     public ScriptedHttpServer Server { get; }
     public AzureBlobObjectStore Store { get; }
+    internal DirectoryInfo ProgressDirectory { get; } = Directory.CreateTempSubdirectory();
+    public int UncommittedBlockLimit { get; init; } = 100_000;
     public Func<HttpTestRequest, HttpTestResponse?>? Intercept { get; set; }
 
-    public void SetContent(string key, string value) =>
-        _blobs[$"scope/{key}"] = new(Encoding.UTF8.GetBytes(value), $"\"version-{++_version}\"");
+    public int UncommittedBlockCount(string key) => _blocks.GetValueOrDefault($"scope/{key}")?.Count ?? 0;
+
+    public void SetContent(string key, string value)
+    {
+        var name = $"scope/{key}";
+        _blobs[name] = new(Encoding.UTF8.GetBytes(value), $"\"version-{++_version}\"");
+        _blocks.Remove(name);
+    }
 
     public string? GetContent(string key) => _blobs.TryGetValue($"scope/{key}", out var blob) ?
         Encoding.UTF8.GetString(blob.Bytes) : null;
 
-    public ValueTask DisposeAsync() => Server.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await Server.DisposeAsync();
+        ProgressDirectory.Delete(recursive: true);
+    }
 
     public static HttpTestResponse Error(int statusCode, string code) => new
     (
@@ -79,9 +96,16 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             throw new InvalidOperationException($"Unexpected Azure fixture request: {request.Method} {request.Target} -> {uri}");
         }
         var name = Uri.UnescapeDataString(uri.AbsolutePath)["/testaccount/archive/".Length..];
+        _blocks.TryGetValue(name, out var pending);
         if (request.Method == "PUT" && component == "block")
         {
-            _blocks[(name, query["blockid"])] = request.Body;
+            var id = query["blockid"];
+            pending ??= _blocks[name] = new(StringComparer.Ordinal);
+            if (pending.Count >= UncommittedBlockLimit && !pending.ContainsKey(id))
+            {
+                return Error(409, "BlockCountExceedsLimit");
+            }
+            pending[id] = request.Body;
             return new(201, Headers: StandardHeaders());
         }
         _blobs.TryGetValue(name, out var existing);
@@ -91,6 +115,17 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             return Error(412, "ConditionNotMet");
         }
 
+        if (request.Method == "GET" && component == "blocklist")
+        {
+            if (existing is null && pending is null) { return Error(404, "BlobNotFound"); }
+            if (query.GetValueOrDefault("blocklisttype") != "uncommitted") { return Error(400, "InvalidQueryParameterValue"); }
+            var document = new XElement("BlockList", new XElement("UncommittedBlocks",
+                pending?.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair =>
+                    new XElement("Block", new XElement("Name", pair.Key), new XElement("Size", pair.Value.Length)))));
+            var headers = StandardHeaders();
+            headers["Content-Type"] = "application/xml";
+            return new(200, Encoding.UTF8.GetBytes(document.ToString()), headers);
+        }
         if (request.Method is "GET" or "HEAD")
         {
             return existing is null ? Error(404, "BlobNotFound") :
@@ -109,7 +144,16 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             {
                 using var blockDocument = new MemoryStream(request.Body);
                 var blocks = XElement.Load(blockDocument);
-                bytes = blocks.Elements().SelectMany(block => _blocks[(name, block.Value)]).ToArray();
+                using var content = new MemoryStream();
+                foreach (var block in blocks.Elements())
+                {
+                    if (pending is null || !pending.TryGetValue(block.Value, out var staged))
+                    {
+                        return Error(400, "InvalidBlockList");
+                    }
+                    content.Write(staged);
+                }
+                bytes = content.ToArray();
             }
             if (request.Headers.TryGetValue("x-ms-copy-source", out var copySource))
             {
@@ -124,6 +168,7 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
 
             var blob = new BlobState(bytes, $"\"version-{++_version}\"");
             _blobs[name] = blob;
+            _blocks.Remove(name);
             var headers = BlobHeaders(blob);
             headers["Content-Length"] = "0";
             headers["x-ms-copy-id"] = Guid.NewGuid().ToString();

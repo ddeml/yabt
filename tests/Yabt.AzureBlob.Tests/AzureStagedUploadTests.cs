@@ -1,4 +1,5 @@
 using System.Text;
+using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Yabt.AzureBlob.Implementation;
 using Yabt.Tests;
@@ -53,9 +54,30 @@ public sealed class AzureStagedUploadTests
     }
 
     [TestMethod]
-    public async Task SourceReadFailureAfterStagingDoesNotCommitAndRetryUsesFreshBlockIds()
+    public async Task TwoTerminalReadFailuresLeaveIdenticalBlocksReusableOnTheThirdAttempt()
     {
-        await using var fixture = new AzureBlobProtocolFixture();
+        await using var fixture = new AzureBlobProtocolFixture { UncommittedBlockLimit = 4 };
+        await FailAtEofAsync(fixture);
+        await FailAtEofAsync(fixture);
+
+        using var retry = new MemoryStream("abcdefgh"u8.ToArray());
+        var validations = 0;
+        await UploadSmallBlocksAsync(fixture, retry, 8, _ =>
+        {
+            validations++;
+            Assert.AreEqual(8L, retry.Position);
+            return Task.CompletedTask;
+        });
+
+        Assert.AreEqual(1, validations);
+        Assert.AreEqual(2, fixture.Server.Requests.Count(IsStage));
+        Assert.AreEqual(1, fixture.Server.Requests.Count(IsCommit));
+        Assert.AreEqual("abcdefgh", fixture.GetContent(Key));
+        Assert.AreEqual(0, fixture.UncommittedBlockCount(Key));
+    }
+
+    private static async Task FailAtEofAsync(AzureBlobProtocolFixture fixture)
+    {
         var failure = new IOException("Terminal source read failed");
         using var failing = new CountingNonSeekableReadStream(new MemoryStream("abcdefgh"u8.ToArray()), count =>
         {
@@ -65,16 +87,129 @@ public sealed class AzureStagedUploadTests
             () => UploadSmallBlocksAsync(fixture, failing, 8, UnexpectedCommit));
 
         Assert.AreSame(failure, caught);
-        var abandoned = fixture.Server.Requests.Where(IsStage).Select(r => r.Target).ToArray();
-        Assert.IsNotEmpty(abandoned);
+        Assert.IsTrue(fixture.Server.Requests.Any(IsStage));
         Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
         Assert.IsNull(fixture.GetContent(Key));
+    }
 
-        using var retry = new MemoryStream("replaced"u8.ToArray());
+    [TestMethod]
+    public async Task RetryStagesOnlyTheChangedBlockEvenWhenTheLengthMatches()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        await FailAtEofAsync(fixture);
+        using var retry = new MemoryStream("abcdWXYZ"u8.ToArray());
         await UploadSmallBlocksAsync(fixture, retry, 8, _ => Task.CompletedTask);
-        var retryBlocks = fixture.Server.Requests.Where(IsStage).Skip(abandoned.Length).Select(r => r.Target).ToArray();
-        Assert.IsEmpty(abandoned.Intersect(retryBlocks, StringComparer.Ordinal));
-        Assert.AreEqual("replaced", fixture.GetContent(Key));
+        var blocks = fixture.Server.Requests.Where(IsStage).ToArray();
+        Assert.HasCount(3, blocks);
+        CollectionAssert.AreEqual("WXYZ"u8.ToArray(), blocks[^1].Body);
+        Assert.AreNotEqual(blocks[1].Target, blocks[2].Target);
+        Assert.AreEqual("abcdWXYZ", fixture.GetContent(Key));
+        Assert.AreEqual(0, fixture.UncommittedBlockCount(Key));
+    }
+
+    [TestMethod]
+    public async Task FullBlockQuotaRefusesNewContentWithoutDiscardingTheOriginal()
+    {
+        await using var fixture = new AzureBlobProtocolFixture { UncommittedBlockLimit = 2 };
+        await FailAtEofAsync(fixture);
+        using var changed = new MemoryStream("abcdWXYZ"u8.ToArray());
+        var failure = await Assert.ThrowsExactlyAsync<Azure.RequestFailedException>(
+            () => UploadSmallBlocksAsync(fixture, changed, 8, UnexpectedCommit));
+        Assert.AreEqual(409, failure.Status);
+        Assert.AreEqual(2, fixture.UncommittedBlockCount(Key));
+        Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
+        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method == "DELETE"));
+        Assert.IsNull(fixture.GetContent(Key));
+
+        using var retry = new MemoryStream("abcdefgh"u8.ToArray());
+        await UploadSmallBlocksAsync(fixture, retry, 8, _ => Task.CompletedTask);
+        Assert.AreEqual("abcdefgh", fixture.GetContent(Key));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ForeignBlocksPreventPublicationAndAreNeverRemoved(bool duringCommit)
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        var blob = fixture.Store.GetContext().ContainerClient.GetBlockBlobClient($"scope/{Key}");
+        var foreignId = Convert.ToBase64String(new byte[48]);
+
+        async Task StageForeignBlockAsync(CancellationToken cancellationToken)
+        {
+            using var foreign = new MemoryStream("abcd"u8.ToArray());
+            await blob.StageBlockAsync(foreignId, foreign, cancellationToken: cancellationToken);
+        }
+
+        if (!duringCommit) { await StageForeignBlockAsync(default); }
+        using var source = new MemoryStream("abcdefgh"u8.ToArray());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            UploadSmallBlocksAsync(fixture, source, source.Length, duringCommit ? StageForeignBlockAsync : UnexpectedCommit));
+
+        Assert.AreEqual(duringCommit ? 3 : 1, fixture.UncommittedBlockCount(Key));
+        Assert.AreEqual(duringCommit ? 3 : 1, fixture.Server.Requests.Count(IsStage));
+        Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
+        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method == "DELETE"));
+        Assert.IsNull(fixture.GetContent(Key));
+    }
+
+    [TestMethod]
+    public async Task AnotherWriterSharingTheOwnerKeyCannotLoseNewlyStagedContent()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        using var first = new MemoryStream("abcdefgh"u8.ToArray());
+        using var other = new MemoryStream("abcdWXYZ"u8.ToArray());
+        var interruption = new IOException("Second writer stopped before publication.");
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            UploadSmallBlocksAsync(fixture, first, first.Length, async _ =>
+            {
+                var failure = await Assert.ThrowsExactlyAsync<IOException>(() =>
+                    UploadSmallBlocksAsync(fixture, other, other.Length, _ => throw interruption));
+                Assert.AreSame(interruption, failure);
+            }));
+
+        Assert.AreEqual(3, fixture.UncommittedBlockCount(Key));
+        Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
+        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method == "DELETE"));
+        Assert.IsNull(fixture.GetContent(Key));
+    }
+
+    [TestMethod]
+    public async Task ConcurrentUploadCanWinWithoutMixingBytesOrBeingReplaced()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        using var first = new MemoryStream("abcdefgh"u8.ToArray());
+        using var winner = new MemoryStream("abcdWXYZ"u8.ToArray());
+        var failure = await Assert.ThrowsExactlyAsync<Azure.RequestFailedException>(() =>
+            UploadSmallBlocksAsync(fixture, first, first.Length, _ =>
+                UploadSmallBlocksAsync(fixture, winner, winner.Length, _ => Task.CompletedTask)));
+
+        Assert.AreEqual(412, failure.Status);
+        Assert.AreEqual("abcdWXYZ", fixture.GetContent(Key));
+        Assert.AreEqual(0, fixture.UncommittedBlockCount(Key));
+        Assert.IsFalse(fixture.Server.Requests.Any(request => request.Method == "DELETE"));
+    }
+
+    [TestMethod]
+    public async Task ReuseRejectsAValidBlockIdWhoseStagedLengthHasChanged()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        await FailAtEofAsync(fixture);
+        var blob = fixture.Store.GetContext().ContainerClient.GetBlockBlobClient($"scope/{Key}");
+        var list = await blob.GetBlockListAsync(BlockListTypes.Uncommitted);
+        var existingId = list.Value.UncommittedBlocks.First().Name;
+        using var truncated = new MemoryStream("x"u8.ToArray());
+        await blob.StageBlockAsync(existingId, truncated);
+
+        using var retry = new MemoryStream("abcdefgh"u8.ToArray());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            UploadSmallBlocksAsync(fixture, retry, retry.Length, UnexpectedCommit));
+
+        Assert.AreEqual(2, fixture.UncommittedBlockCount(Key));
+        Assert.AreEqual(3, fixture.Server.Requests.Count(IsStage));
+        Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
+        Assert.IsNull(fixture.GetContent(Key));
     }
 
     [TestMethod]
@@ -108,6 +243,27 @@ public sealed class AzureStagedUploadTests
 
         Assert.AreEqual(cancellation.Token, error.CancellationToken);
         Assert.IsTrue(fixture.Server.Requests.Any(IsStage));
+        Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
+        Assert.IsNull(fixture.GetContent(Key));
+    }
+
+    [TestMethod]
+    public async Task CancellationAtEofDuringReuseLeavesAllBlocksPendingWithoutRetransmission()
+    {
+        await using var fixture = new AzureBlobProtocolFixture();
+        await FailAtEofAsync(fixture);
+        using var cancellation = new CancellationTokenSource();
+        using var source = new CountingNonSeekableReadStream(new MemoryStream("abcdefgh"u8.ToArray()), count =>
+        {
+            if (count == 0) { cancellation.Cancel(); }
+        });
+
+        var failure = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            UploadSmallBlocksAsync(fixture, source, 8, UnexpectedCommit, cancellation.Token));
+
+        Assert.AreEqual(cancellation.Token, failure.CancellationToken);
+        Assert.AreEqual(2, fixture.UncommittedBlockCount(Key));
+        Assert.AreEqual(2, fixture.Server.Requests.Count(IsStage));
         Assert.IsFalse(fixture.Server.Requests.Any(IsCommit));
         Assert.IsNull(fixture.GetContent(Key));
     }
@@ -154,12 +310,14 @@ public sealed class AzureStagedUploadTests
         AzureBlobProtocolFixture fixture,
         Stream source,
         long length,
-        Func<CancellationToken, Task> beforeCommit
+        Func<CancellationToken, Task> beforeCommit,
+        CancellationToken cancellationToken = default
     ) =>
         AzureStagedUpload.UploadAsync
         (
             fixture.Store.GetContext().ContainerClient.GetBlockBlobClient($"scope/{Key}"),
-            source, length, ContentType, Metadata, beforeCommit, AzureTestServices.TemporaryContent, 4, default
+            source, length, ContentType, Metadata, beforeCommit, AzureTestServices.TemporaryContent, 4, cancellationToken,
+            fixture.ProgressDirectory.FullName
         );
 
     private static bool IsStage(HttpTestRequest request) =>

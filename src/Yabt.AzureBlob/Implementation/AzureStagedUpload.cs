@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+using System.Security.Cryptography;
 using Azure;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
@@ -20,7 +20,8 @@ internal static class AzureStagedUpload
         Func<CancellationToken, Task> beforeCommit,
         ITemporaryContentFactory temporaryContentFactory,
         long blockSize,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string? progressDirectory = null
     )
     {
         ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
@@ -33,12 +34,17 @@ internal static class AzureStagedUpload
             throw new ArgumentOutOfRangeException(nameof(expectedLength), "Object exceeds Azure's block blob size limit.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        var ownerKey = await AzureBlockIdentity.LoadOwnerKeyAsync
+        (
+            progressDirectory is null ? LocalStateDirectory.GetProgressDirectory() : Path.GetFullPath(progressDirectory),
+            cancellationToken
+        );
+        var identity = new AzureBlockIdentity(blob, ownerKey);
+        var staged = await identity.ReadStagingAsync(blob, cancellationToken);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[81_920];
         var blockIds = new List<string>();
-        // Match the SDK's 48-byte IDs so a previous interrupted SDK upload can coexist.
-        // Each new attempt owns its block IDs, including when another writer races the commit.
-        var idBytes = new byte[48];
-        Guid.NewGuid().TryWriteBytes(idBytes.AsSpan(8));
         var remaining = expectedLength;
         while (remaining > 0)
         {
@@ -53,14 +59,25 @@ internal static class AzureStagedUpload
                 {
                     throw new InvalidDataException($"Source ended before the expected {expectedLength} bytes.");
                 }
+                hash.AppendData(buffer, 0, count);
                 await block.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
             }
 
             await block.SealAsync(cancellationToken);
-            await using var reader = block.OpenRead();
-            BinaryPrimitives.WriteInt64LittleEndian(idBytes, blockIds.Count);
-            var blockId = Convert.ToBase64String(idBytes);
-            await blob.StageBlockAsync(blockId, reader, cancellationToken: cancellationToken);
+            var blockId = identity.Create(blockIds.Count, hash.GetHashAndReset());
+            if (staged.TryGetValue(blockId, out var length))
+            {
+                if (length != blockLength)
+                {
+                    throw new InvalidDataException("Staged Azure block length conflicts with its content identity.");
+                }
+            }
+            else
+            {
+                await using var reader = block.OpenRead();
+                await blob.StageBlockAsync(blockId, reader, cancellationToken: cancellationToken);
+                staged.Add(blockId, blockLength);
+            }
             blockIds.Add(blockId);
             remaining -= blockLength;
         }
@@ -71,6 +88,14 @@ internal static class AzureStagedUpload
         }
         cancellationToken.ThrowIfCancellationRequested();
         await beforeCommit(cancellationToken);
+        // Commit discards omitted blocks. Detect new staging even from another
+        // process sharing this user profile. The archive lock serializes YABT
+        // writers across the final observation and the conditional commit.
+        var current = await identity.ReadStagingAsync(blob, cancellationToken);
+        if (current.Any(pair => !staged.TryGetValue(pair.Key, out var size) || pair.Value != size))
+        {
+            throw new InvalidDataException("Azure staging changed during upload. Check for another writer.");
+        }
         await blob.CommitBlockListAsync
         (
             blockIds,

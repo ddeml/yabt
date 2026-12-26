@@ -78,7 +78,8 @@ internal sealed class AzureBlobBackupRootStoreResolver
             _containerClientFactory,
             _objectStoreLogger,
             _timeProvider,
-            _temporaryContentFactory
+            _temporaryContentFactory,
+            _configuration
         );
     }
 
