@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,6 +16,46 @@ namespace Yabt.Sync.Tests;
 [TestClass]
 public sealed class IncrementalBackupTests
 {
+    [TestMethod]
+    public async Task NewMirrorFileStreamsOnceAndPublishesTheHashWithoutReplay()
+    {
+        using var fixture = new BackupFixture(withStaging: true);
+        await fixture.WriteSourceAsync("first.txt", "streamed content");
+        var result = await fixture.BackupAsync();
+
+        Assert.IsTrue(result.Completed, result.Message);
+        Assert.AreEqual(1, result.NewCount);
+        Assert.AreEqual(1, fixture.Source.OpenedKeys.Count(key => key == "first.txt"));
+        Assert.AreEqual("streamed content", fixture.ReadTarget("first.txt"));
+        Assert.AreEqual(0, fixture.Replays.Created);
+        using var manifest = await fixture.ReadManifestAsync();
+        var entry = manifest.Entries.Single();
+        Assert.AreEqual("first.txt", entry.RelativePath);
+        Assert.AreEqual(ArchiveHash.Compute("streamed content"u8), entry.ContentHash);
+
+        await fixture.ReplaceSourceAsync("first.txt", "replacement content");
+        var replacement = await fixture.BackupAsync();
+        Assert.IsTrue(replacement.Completed, replacement.Message);
+        Assert.AreEqual(1, replacement.ChangedCount);
+        Assert.IsTrue(fixture.Replays.Created > 0);
+    }
+
+    [TestMethod]
+    public async Task ReadFailureDuringStagingPreservesExtrasAndPreventsPublishingManifest()
+    {
+        using var fixture = new BackupFixture(withStaging: true);
+        await fixture.PrepareChangedRootAsync();
+        await fixture.WriteSourceAsync("branch/bad.txt", "partially readable file");
+        fixture.Source.FailingStreamKey = "branch/bad.txt";
+
+        var result = await fixture.BackupAsync();
+
+        Assert.IsFalse(result.Completed);
+        Assert.AreEqual("source/branch/bad.txt", result.Failures!.Single().RelativePath);
+        Assert.IsFalse(fixture.Target.TryGetObject("branch/bad.txt", out _));
+        fixture.AssertIncompleteRunPreservesCheckpointAndExtras();
+    }
+
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
@@ -299,7 +340,7 @@ public sealed class IncrementalBackupTests
     {
         private readonly ServiceProvider _services;
 
-        public BackupFixture(bool withProgress = false, bool progressEnabled = true)
+        public BackupFixture(bool withProgress = false, bool progressEnabled = true, bool withStaging = false)
         {
             var services = new ServiceCollection();
             services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
@@ -319,15 +360,24 @@ public sealed class IncrementalBackupTests
             services.AddSingleton<IArchiveLocationResolver>(new TestLocationResolver(Source));
             services.AddSingleton<IBackupRootStoreResolver>
             (
-                new TestStoreResolver(withProgress ? new IdentifiedTarget(Target) : Target)
+                new TestStoreResolver(withStaging ? new StagedTarget(Target) : withProgress ? new IdentifiedTarget(Target) : Target)
             );
-            services.AddSingleton<IRestoreDestinationFactory>(new ReplayFactory());
+            services.AddSingleton<IRestoreDestinationFactory>(Replays);
             _services = services.BuildServiceProvider();
         }
 
         public ObservedSource Source { get; } = new();
 
         public MemoryObjectStore Target { get; } = new();
+
+        public ReplayFactory Replays { get; } = new();
+
+        public async Task<ArchiveChangeManifest> ReadManifestAsync()
+        {
+            await using var stored = await Target.OpenReadAsync(ArchiveChangeManifest.BrotliFileName);
+            await using var decompressed = new BrotliStream(stored.Content, CompressionMode.Decompress);
+            return await _services.GetRequiredService<IChangeManifestSerializer>().ReadAsync(decompressed);
+        }
 
         public string? ProgressDirectory { get; }
 
@@ -415,6 +465,8 @@ public sealed class IncrementalBackupTests
 
         public Action<string>? BeforeRead { get; set; }
 
+        public string? FailingStreamKey { get; set; }
+
         public Func<ObjectPath, FolderPolicy>? ReadPolicy { get; set; }
 
         public Task EnsureReadyAsync(CancellationToken cancellationToken = default) =>
@@ -427,6 +479,10 @@ public sealed class IncrementalBackupTests
         {
             OpenedKeys.Add(key);
             BeforeRead?.Invoke(key);
+            if (key == FailingStreamKey)
+            {
+                return Task.FromResult(new ArchiveObjectContent(new FailingAfterOneByte()));
+            }
             return Contents.OpenReadAsync(key, cancellationToken);
         }
 
@@ -532,10 +588,41 @@ public sealed class IncrementalBackupTests
 
     private sealed class ReplayFactory : IRestoreDestinationFactory
     {
+        public int Created { get; private set; }
+
         public IRestoreDestination Create(string rootPath, IObjectStore? store = null) =>
             throw new NotSupportedException();
 
-        public Stream CreateComparisonReplayStream() => new MemoryStream();
+        public Stream CreateComparisonReplayStream()
+        {
+            Created++;
+            return new MemoryStream();
+        }
+    }
+
+    private sealed class FailingAfterOneByte() : MemoryStream([0])
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Position == 0 ? base.ReadAsync(buffer, cancellationToken) : throw new IOException("Source read interrupted.");
+    }
+
+    private sealed class StagedTarget(MemoryObjectStore inner) : IdentifiedTarget(inner), IStagedObjectStore
+    {
+        public long MinimumStagedUploadLength => 1;
+
+        public async Task UploadStagedAsync
+        (
+            string key, Stream content, long expectedLength, string contentType, IReadOnlyDictionary<string, string> metadata,
+            Func<CancellationToken, Task> beforeCommit, CancellationToken cancellationToken = default
+        )
+        {
+            using var staged = new MemoryStream();
+            await content.CopyToAsync(staged, cancellationToken);
+            Assert.AreEqual(expectedLength, staged.Length);
+            await beforeCommit(cancellationToken);
+            staged.Position = 0;
+            await UploadAsync(key, staged, contentType, metadata, cancellationToken);
+        }
     }
 
     private sealed class ProgressOptionsMonitor(YabtSyncOptions _value) : IOptionsMonitor<YabtSyncOptions>
@@ -547,7 +634,7 @@ public sealed class IncrementalBackupTests
         public IDisposable? OnChange(Action<YabtSyncOptions, string?> listener) => null;
     }
 
-    private sealed class IdentifiedTarget(MemoryObjectStore _inner) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity
+    private class IdentifiedTarget(MemoryObjectStore _inner) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity
     {
         public string OperationIdentity { get; } = "test-target:" + Guid.NewGuid().ToString("N");
 

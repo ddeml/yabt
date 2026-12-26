@@ -5,9 +5,11 @@ using Azure;
 using Azure.Storage;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
 using Azure.Storage.Sas;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Yabt.Common;
 using Yabt.Core.Abstractions;
 using Yabt.Core.Models;
 
@@ -18,11 +20,43 @@ internal sealed class AzureBlobObjectStore
     IOptionsMonitor<AzureBlobObjectStoreOptions> _options,
     AzureBlobContainerClientFactory _containerClientFactory,
     ILogger<AzureBlobObjectStore> _logger,
-    TimeProvider _timeProvider
-) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity
+    TimeProvider _timeProvider,
+    ITemporaryContentFactory _temporaryContentFactory
+) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity, IStagedObjectStore
 {
     private readonly object _contextLock = new();
     private AzureBlobObjectStoreContext? _context;
+
+    public long MinimumStagedUploadLength => AzureStagedUpload.DefaultBlockSize;
+
+    public async Task UploadStagedAsync
+    (
+        string key,
+        Stream content,
+        long expectedLength,
+        string contentType,
+        IReadOnlyDictionary<string, string> metadata,
+        Func<CancellationToken, Task> beforeCommit,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var normalizedKey = NormalizeObjectKey(key);
+        _logger.LogAzureBlobObjectUpload(normalizedKey);
+        try
+        {
+            var context = GetContext();
+            var blob = context.ContainerClient.GetBlockBlobClient(GetBlobName(context, normalizedKey));
+            await AzureStagedUpload.UploadAsync
+            (
+                blob, content, expectedLength, contentType, metadata, beforeCommit,
+                _temporaryContentFactory, AzureStagedUpload.DefaultBlockSize, cancellationToken
+            );
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new YabtAzureBlobException($"Staged upload failed for Azure Blob object '{normalizedKey}'.", ex);
+        }
+    }
 
     public string OperationIdentity
     {

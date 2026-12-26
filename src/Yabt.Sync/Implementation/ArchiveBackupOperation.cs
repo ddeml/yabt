@@ -458,6 +458,24 @@ internal sealed class ArchiveBackupOperation
                 return;
             }
 
+            if (writeChanges && projectedObject.IsDirectSourceFile && projectedObject.Projection is null &&
+                context.TargetStore is IStagedObjectStore stagedStore &&
+                projectedObject.ContentLength is long sourceLength &&
+                sourceLength >= stagedStore.MinimumStagedUploadLength)
+            {
+                var manifestEntry = await _contentTransfer.UploadStagedProjectedObjectAsync
+                (
+                    stagedStore, context.TargetDescriptor.Layout, projectedObject, relativePath,
+                    sourceLength, EnsureChangeManifestInvalidatedAsync, currentCancellationToken
+                );
+                summary.AddNew();
+                nextManifestEntries.Add(relativePath, manifestEntry);
+                _logger.ReportBackupObjectAdded(relativePath,
+                    existingNonemptyDirectoryPaths.Contains(ArchivePathRules.GetParentPrefix(relativePath)),
+                    projection: null);
+                return;
+            }
+
             await using var preparedNewContent = writeChanges ?
                 await _contentTransfer.PrepareProjectedObjectContentAsync(
                     projectedObject,

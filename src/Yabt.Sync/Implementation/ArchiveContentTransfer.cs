@@ -15,6 +15,55 @@ internal sealed class ArchiveContentTransfer
 {
     internal const int DefaultBufferSize = 81_920;
 
+    internal async Task<ArchiveChangeManifestEntry> UploadStagedProjectedObjectAsync
+    (
+        IStagedObjectStore targetStore,
+        ArchiveLayout targetLayout,
+        ArchiveProjectedObject projectedObject,
+        string relativePath,
+        long expectedLength,
+        Func<CancellationToken, Task> invalidateManifest,
+        CancellationToken cancellationToken
+    )
+    {
+        _logger.ReportObjectReadOperation(relativePath, "backup staged upload");
+        var targetKey = targetLayout.ToLiveObjectKey(relativePath);
+        ArchiveObjectContent? source = null;
+        try
+        {
+            source = await projectedObject.OpenContentAsync(cancellationToken);
+            using var hashing = new ContentHashingReadStream(source.Content);
+            ArchiveChangeManifestEntry? entry = null;
+            await targetStore.UploadStagedAsync
+            (
+                targetKey, hashing, expectedLength, source.ContentType,
+                source.Metadata ?? ArchiveManifestStore.EmptyMetadata,
+                async commitToken =>
+                {
+                    if (!hashing.EndOfStreamReached || hashing.BytesRead != expectedLength)
+                    {
+                        throw new YabtSyncException($"Incomplete source content for staged upload of '{relativePath}'.");
+                    }
+                    entry = CreateManifestEntry(relativePath, projectedObject, expectedLength, hashing.CompleteHash());
+                    var finishedSource = source;
+                    source = null;
+                    await finishedSource.DisposeAsync();
+                    await invalidateManifest(commitToken);
+                },
+                cancellationToken
+            );
+            return entry ?? throw new YabtSyncException($"Staged upload of '{relativePath}' bypassed validation.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new YabtSyncException($"Backup staged upload failed for '{relativePath}' to '{targetKey}'.", ex);
+        }
+        finally
+        {
+            if (source is not null) { await source.DisposeAsync(); }
+        }
+    }
+
     internal async Task<ArchiveChangeManifestEntry> UploadProjectedObjectAsync
     (
         IObjectStore targetStore,

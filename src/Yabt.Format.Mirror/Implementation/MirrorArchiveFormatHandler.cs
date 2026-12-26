@@ -302,7 +302,7 @@ internal sealed class MirrorArchiveFormatHandler
             sourceObject.ContentHash,
             changeFingerprint,
             sourceObject.Projection
-        );
+        ) { IsDirectSourceFile = sourceObject.Projection is null };
     }
 
     private static string? GetChangeFingerprint(ArchiveObjectInfo sourceObject)

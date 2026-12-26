@@ -188,7 +188,8 @@ public sealed class AzureBlobObjectStoreTests
             options,
             new AzureBlobContainerClientFactory(new TestTokenCredential()),
             NullLogger<AzureBlobObjectStore>.Instance,
-            TimeProvider.System
+            TimeProvider.System,
+            AzureTestServices.TemporaryContent
         );
 
         var firstContext = store.GetContext();
@@ -228,7 +229,8 @@ public sealed class AzureBlobObjectStoreTests
             new TestOptionsMonitor<AzureBlobObjectStoreOptions>(options),
             new AzureBlobContainerClientFactory(new TestTokenCredential()),
             NullLogger<AzureBlobObjectStore>.Instance,
-            TimeProvider.System
+            TimeProvider.System,
+            AzureTestServices.TemporaryContent
         );
     }
 }

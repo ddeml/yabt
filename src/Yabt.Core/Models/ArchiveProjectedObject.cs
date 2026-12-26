@@ -9,4 +9,8 @@ public sealed record ArchiveProjectedObject
     string? ContentHash = default,
     string? ChangeFingerprint = default,
     ArchiveProjectionProvenance? Projection = default
-);
+)
+{
+    /// <summary>True when opening content reads an ordinary source file without generating an artifact.</summary>
+    public bool IsDirectSourceFile { get; init; }
+}

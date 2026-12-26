@@ -275,7 +275,8 @@ public sealed class AzureBlobBackupRootStoreResolverTests
             logger ?? NullLogger<AzureBlobBackupRootStoreResolver>.Instance,
             NullLogger<AzureBlobObjectStore>.Instance,
             new AzureBlobContainerClientFactory(new TestTokenCredential()),
-            TimeProvider.System
+            TimeProvider.System,
+            AzureTestServices.TemporaryContent
         );
 
     private static IConfiguration CreateConfiguration

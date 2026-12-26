@@ -252,6 +252,13 @@ ignored; it can be deleted when no operation is using that progress directory.
 
 ### Temporary content
 
+For a new mirror file of at least 8 MiB, Azure Blob backup reads the source once
+and stages one block at a time. It publishes the blob after checking the file
+length, reading through EOF, and computing its content hash. The normal block
+size is 8 MiB and increases for files that would exceed Azure's block count
+limit. An interrupted file starts again on the next backup. Replacing existing
+files and generating ZIP packages can still require file-sized local scratch.
+
 Replayable generated content can use memory up to 8 MiB per buffer, sharing a
 64 MiB allocated-capacity budget across the host. It spills to private temporary
 files when either limit is reached. Configure

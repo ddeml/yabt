@@ -31,6 +31,7 @@ public static class YabtAzureBlobServiceCollectionExtensions
         var optionsBuilder = services.AddOptions<AzureBlobObjectStoreOptions>();
         optionsBuilder.BindYabtConfiguration(effectiveConfigSectionPath);
 
+        services.AddYabtTemporaryContent();
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<TokenCredential>(_ => new DefaultAzureCredential());
         services.TryAddSingleton<AzureBlobContainerClientFactory>();

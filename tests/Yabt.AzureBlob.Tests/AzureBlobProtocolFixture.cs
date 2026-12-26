@@ -34,7 +34,8 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
             new TestOptionsMonitor<AzureBlobObjectStoreOptions>(options),
             new AzureBlobContainerClientFactory(new TestTokenCredential()),
             NullLogger<AzureBlobObjectStore>.Instance,
-            TimeProvider.System
+            TimeProvider.System,
+            AzureTestServices.TemporaryContent
         );
     }
 

@@ -12,7 +12,8 @@ internal sealed class AzureBlobBackupRootStoreResolver
     ILogger<AzureBlobBackupRootStoreResolver> _logger,
     ILogger<AzureBlobObjectStore> _objectStoreLogger,
     AzureBlobContainerClientFactory _containerClientFactory,
-    TimeProvider _timeProvider
+    TimeProvider _timeProvider,
+    ITemporaryContentFactory _temporaryContentFactory
 ) : IBackupRootStoreResolver
 {
     public string StoreKind => AzureBlobObjectStoreKind.Value;
@@ -76,7 +77,8 @@ internal sealed class AzureBlobBackupRootStoreResolver
             new AzureBlobObjectStoreOptionsSnapshot(options),
             _containerClientFactory,
             _objectStoreLogger,
-            _timeProvider
+            _timeProvider,
+            _temporaryContentFactory
         );
     }
 
