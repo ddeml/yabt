@@ -24,7 +24,8 @@ internal sealed class ArchiveContentTransfer
         long expectedLength,
         Func<CancellationToken, Task> invalidateManifest,
         CancellationToken cancellationToken,
-        ArchiveObjectContent? preparedContent = null
+        ArchiveObjectContent? preparedContent = null,
+        RecoveryPages? pages = null
     )
     {
         _logger.ReportObjectReadOperation(relativePath, "backup staged upload");
@@ -33,26 +34,41 @@ internal sealed class ArchiveContentTransfer
         try
         {
             source = preparedContent ?? await projectedObject.OpenContentAsync(cancellationToken);
-            using var hashing = new ContentHashingReadStream(source.Content);
+            using var hashing = new ContentHashingReadStream(source.Content, includeSha256: pages is not null);
             ArchiveChangeManifestEntry? entry = null;
-            await targetStore.UploadStagedAsync
-            (
-                targetKey, hashing, expectedLength, source.ContentType,
-                source.Metadata ?? ArchiveManifestStore.EmptyMetadata,
-                async commitToken =>
+            async Task BeforeCommit(CancellationToken commitToken)
+            {
+                if (!hashing.EndOfStreamReached || hashing.BytesRead != expectedLength || source is null)
                 {
-                    if (!hashing.EndOfStreamReached || hashing.BytesRead != expectedLength)
-                    {
-                        throw new YabtSyncException($"Incomplete source content for staged upload of '{relativePath}'.");
-                    }
-                    entry = CreateManifestEntry(relativePath, projectedObject, expectedLength, hashing.CompleteHash());
-                    var finishedSource = source;
-                    source = null;
-                    if (preparedContent is null) { await finishedSource.DisposeAsync(); }
-                    await invalidateManifest(commitToken);
-                },
-                cancellationToken
-            );
+                    throw new YabtSyncException($"Incomplete source content for staged upload of '{relativePath}'.");
+                }
+                entry = CreateManifestEntry(relativePath, projectedObject, expectedLength, hashing.CompleteHash());
+                var finishedSource = source;
+                source = null;
+                if (preparedContent is null) { await finishedSource.DisposeAsync(); }
+                await invalidateManifest(commitToken);
+            }
+
+            var metadata = source.Metadata ?? ArchiveManifestStore.EmptyMetadata;
+            if (pages is not null && targetStore is IVersionedArchiveStore versioned)
+            {
+                var version = await versioned.UploadStagedVersionedAsync
+                (
+                    targetKey, hashing, expectedLength, source.ContentType, metadata, BeforeCommit, cancellationToken
+                );
+                if (entry is not null)
+                {
+                    await pages.RecordAsync(targetKey,
+                        new(version, expectedLength, hashing.Sha256!, entry.ContentHash!), cancellationToken);
+                }
+            }
+            else
+            {
+                await targetStore.UploadStagedAsync
+                (
+                    targetKey, hashing, expectedLength, source.ContentType, metadata, BeforeCommit, cancellationToken
+                );
+            }
             return entry ?? throw new YabtSyncException($"Staged upload of '{relativePath}' bypassed validation.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -72,7 +88,8 @@ internal sealed class ArchiveContentTransfer
         ArchiveProjectedObject projectedObject,
         string relativePath,
         CancellationToken cancellationToken,
-        ArchiveObjectContent? preparedContent = default
+        ArchiveObjectContent? preparedContent = default,
+        RecoveryPages? pages = null
     )
     {
         _logger.LogTrace(nameof(UploadProjectedObjectAsync));
@@ -87,7 +104,7 @@ internal sealed class ArchiveContentTransfer
             return await UploadStagedProjectedObjectAsync
             (
                 staged, targetLayout, projectedObject, relativePath, length,
-                static _ => Task.CompletedTask, cancellationToken, preparedContent
+                static _ => Task.CompletedTask, cancellationToken, preparedContent, pages
             );
         }
 
@@ -95,6 +112,8 @@ internal sealed class ArchiveContentTransfer
         ArchiveObjectContent? openedContent = null;
         try
         {
+            ArchiveChangeManifestEntry entry;
+            RecoveryDigest? receipt = null;
             try
             {
                 var content = preparedContent;
@@ -105,14 +124,20 @@ internal sealed class ArchiveContentTransfer
                     content = openedContent;
                 }
 
-                using var hashingContent = new ContentHashingReadStream(content.Content);
-
-                await targetStore.UploadAsync(
-                    targetKey,
-                    hashingContent,
-                    content.ContentType,
-                    content.Metadata ?? ArchiveManifestStore.EmptyMetadata,
-                    cancellationToken);
+                using var hashingContent = new ContentHashingReadStream(content.Content, includeSha256: pages is not null);
+                var metadata = content.Metadata ?? ArchiveManifestStore.EmptyMetadata;
+                string? version = null;
+                if (pages is not null && targetStore is IVersionedArchiveStore versioned)
+                {
+                    version = await versioned.UploadVersionedAsync
+                    (
+                        targetKey, hashingContent, content.ContentType, metadata, cancellationToken
+                    );
+                }
+                else
+                {
+                    await targetStore.UploadAsync(targetKey, hashingContent, content.ContentType, metadata, cancellationToken);
+                }
 
                 var endProbe = new byte[1];
                 var unreadByteCount = await hashingContent.ReadAsync(
@@ -124,11 +149,15 @@ internal sealed class ArchiveContentTransfer
                         $"Target upload for '{targetKey}' completed before consuming all projected content.");
                 }
 
-                return CreateManifestEntry(
+                entry = CreateManifestEntry(
                     relativePath,
                     projectedObject,
                     hashingContent.BytesRead,
                     hashingContent.CompleteHash());
+                if (version is not null)
+                {
+                    receipt = new(version, hashingContent.BytesRead, hashingContent.Sha256!, entry.ContentHash!);
+                }
             }
             finally
             {
@@ -137,6 +166,8 @@ internal sealed class ArchiveContentTransfer
                     await openedContent.DisposeAsync();
                 }
             }
+            if (receipt is not null) { await pages!.RecordAsync(targetKey, receipt, cancellationToken); }
+            return entry;
         }
         catch (Exception ex)
         {
@@ -430,7 +461,7 @@ internal sealed class ArchiveContentTransfer
         return true;
     }
 
-    private static ArchiveChangeManifestEntry CreateManifestEntry
+    internal static ArchiveChangeManifestEntry CreateManifestEntry
     (
         string relativePath,
         ArchiveProjectedObject projectedObject,

@@ -131,6 +131,17 @@ a log path that overlaps the command's source, selected filesystem archive, or
 restore destination so the growing log cannot become synchronization input or
 block creation of a root.
 
+Azure backups retain checksummed, version-bound target digests under
+`.yabt-tmp/recovery-v1`. A resumed backup rehashes the current source
+and reuses matching versions without downloading those payloads again.
+See [backup recovery](docs/backup-resume-validation.md). Before resuming
+an older or unattended seed, configure the
+[comparison allowance](docs/azure-download-limit.md) and set
+`Sync:RequireComparisonDownloadBudget` to `true`. Otherwise unproven
+objects may require unrestricted downloads. A separate
+[regional reader](docs/regional-validation.md) can establish evidence
+for an interrupted Azure seed. Full verification remains independent.
+
 If an Azure archive was created by an earlier development build, run one current
 `backup` before the first restore. This upgrades a schema-version-1 or
 schema-version-2 live change manifest to version 3 with exact root-descriptor

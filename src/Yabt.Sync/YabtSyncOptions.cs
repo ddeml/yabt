@@ -25,6 +25,16 @@ public sealed class YabtSyncOptions
     /// <summary>Local per-user checkpoint directory, outside every operation data location.</summary>
     public string? ProgressDirectory { get; init; }
 
+    /// <summary>Optional authenticated regional target inventory. Requires both companion settings.</summary>
+    public string? RegionalInventoryPath { get; init; }
+
+    public string? RegionalInventoryKeyPath { get; init; }
+
+    public Guid? RegionalInventoryRunId { get; init; }
+
+    /// <summary>Refuse unattended backup without a provider-enforced comparison budget.</summary>
+    public bool? RequireComparisonDownloadBudget { get; init; }
+
     /// <summary>Flush after this many completed units. Defaults to 32.</summary>
     public int? ProgressFlushUnitCount { get; init; }
 

@@ -378,6 +378,29 @@ Azure uses create-only copies, checks the original ETag at copy and deletion,
 and leases the confirmed destination version across the conditional delete.
 Never silently fall back to downloading the original for a history move.
 
+Versioned backup targets implement `IVersionedArchiveStore`. Pin target
+settings during the operation. Capture an upload or block-commit ETag
+from the acknowledgement, never from a later HEAD. Azure normalizes
+bare listing versions and quoted ETags at the provider boundary. Bind
+conditional reads and replacement history moves to the observed version.
+Only a completed source read and confirmed target version support a
+receipt. Keep bounded, checksummed, copy-on-write recovery pages under
+`.yabt-tmp/recovery-v1`. Publish their root last under the writer lock.
+They prove target bytes only. Missing evidence loses speed, never data.
+Rehash the current source including all ZIP roles. Preserve spillable
+replay, failure gates, deferred cleanup and final manifest publication.
+Dry runs never write receipts. Explicit verification bypasses them.
+
+Require an independent, durable comparison allowance on unattended Azure
+backup launchers. Reserve before every comparison GET including retries.
+Do not grant new allowance because of a restart, damaged state or lost
+journal. Only import a complete authenticated regional inventory bound to
+the expected run, store, layout scope and archive. Check each current
+version and source independently. Keep the regional job read-only and
+separate from ordinary backup. External credit, location, rates, cost
+ledger and independent shutdown gates must hold before any dispatch.
+See `docs/backup-resume-validation.md` and `docs/regional-validation.md`.
+
 Backup location validation is bounded and best effort. Before target
 initialization or locking, the provider rejects known overlap between the
 selected source subtree and the whole writable target root, including history,

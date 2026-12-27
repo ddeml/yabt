@@ -15,6 +15,7 @@ public static class YabtEventIds
     public const int OperationProgressUnavailable = 1009;
     public const int OperationProgressResumed = 1010;
     public const int OperationProgressCleanupFailed = 1011;
+    public const int BackupRecovery = 1012;
 
     public const int ArchiveObjectUnchanged = 1100;
     public const int BackupObjectAdded = 1101;

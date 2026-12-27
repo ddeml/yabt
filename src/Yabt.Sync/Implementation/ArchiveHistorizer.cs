@@ -53,7 +53,8 @@ internal sealed class ArchiveHistorizer
     (
         string relativePath,
         string operationName,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string? expectedVersion = null
     )
     {
         _logger.LogTrace(nameof(MoveObjectAsync));
@@ -65,7 +66,14 @@ internal sealed class ArchiveHistorizer
             cancellationToken);
         try
         {
-            await _store.MoveAsync(sourceKey, destinationKey, cancellationToken);
+            if (expectedVersion is not null && _store is IVersionedArchiveStore versioned)
+            {
+                await versioned.MoveVersionAsync(sourceKey, destinationKey, expectedVersion, cancellationToken);
+            }
+            else
+            {
+                await _store.MoveAsync(sourceKey, destinationKey, cancellationToken);
+            }
         }
         catch (Exception ex)
         {

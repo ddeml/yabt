@@ -1,154 +1,120 @@
 # Backup resume without repeated archive downloads
 
-Design proposal, 2026-12-19, updated 2026-12-26. The server-side Azure
-history move is implemented and tested locally. Evidence for avoiding
-repeated comparisons of committed files remains a separate proposal.
+Implemented for Azure Blob targets, 27 December 2026. Other providers keep
+their existing comparison behavior. The versioned capability is optional.
+The archive layout, root descriptor and change manifest remain unchanged.
 
-## What goes wrong today
+## Why an interrupted seed was expensive
 
-The [resume measurements](incremental-resume-measurements.md) show that
-prioritizing pending work reduces time to the next commit. Completed folders
-still need validation. The current implementation loses a useful distinction
-between a file we have already committed and an unknown file of the same size.
+[Prioritizing pending work](incremental-resume-measurements.md) reduces time
+to the next commit. The disposable SQLite journal tracks the frontier and
+completed units. It cannot certify file contents. A first seed has no
+published manifest, and modifying an existing archive invalidates the old
+one. Without independent evidence, the old same-length fallback compared
+both streams through EOF and could download the entire prefix repeatedly.
 
-1. `OperationProgressJournal` persists paths, unit completion and the child
-   frontier. `BackupFolderTraversal` visits unfinished work first and returns
-   to completed folders. Neither component retains a file's content evidence.
-2. `ArchiveBackupOperation` builds the next manifest in a temporary index.
-   The initial seed has no published manifest. On a subsequent modifying run,
-   `BackupManifestTransaction` invalidates the previous manifest and removes
-   it. `ArchiveManifestStore` correctly refuses an invalidated manifest.
-3. Without a trusted entry, `ArchiveContentTransfer.CompareProjectedObjectAsync`
-   opens both streams for a same-length candidate. Equal files are read to
-   EOF. The Azure provider calls `DownloadStreamingAsync`. Repeating this
-   after every interruption can transfer the completed prefix repeatedly.
+## What survives a restart
 
-Earlier versions could also download and upload the old payload when a
-synchronous Azure history copy failed. The new history path removes that
-fallback. It does not prevent reads during comparison or verification.
+A version identifies one state of one exact key within one target. Azure
+normalizes bare and quoted ETags from both [listings][list] at the provider
+boundary. YABT hashes the outgoing stream with SHA-256 and the manifest's
+xxHash128 together. A receipt requires EOF, length validation, successful
+source close and the actual [upload][put] or [block commit][commit]
+acknowledgement. No receipt is issued from a block list, a precommit
+callback, a timed-out upload or a later properties request.
 
-## Capture successful writes
+Each record contains the exact store key, target version, length and
+both digests. It makes no claim about source identity or completion.
+The binding hashes the scheme, archive ID and layout, target identity,
+source store identity when available, selected prefix, source descriptor
+digest and root format. Recompute the current projection every time.
+No secret, URL, source revision or stale policy controls reuse.
 
-Introduce an optional provider capability for versioned observations and
-conditional operations. Keep version tokens opaque outside the provider.
-Scope each token to the store identity and exact object key. A version
-identifies an observed object state. It cannot establish content equality
-between different objects.
+- Changes accumulate in batches of up to 256 records, 1 MiB or 30 seconds
+  at object boundaries. A 256 MiB or larger object triggers a flush.
+  A controlled stop attempts a final flush under the still-owned lock.
+- `.yabt-tmp/recovery-v1/<binding>/root.json` points to a copy-on-write
+  tree of immutable, SHA-256 checked pages. Readers load only relevant
+  ranges with a temporary disk index and one hot page per level.
+  Checksums assume trusted archive writers, as for ordinary manifests.
+- The lock holder writes pages first, then conditionally publishes the
+  small root. An ambiguous acknowledgement requires exact readback.
+  An abrupt termination can leave unreferenced pages and unproven blobs.
+  A broken page invalidates its range. A broken root disables the
+  binding and is preserved for diagnosis. Deleting evidence costs speed.
+- After successful publication and history handling, reclaim only
+  superseded pages proven to belong to this operation, conditionally by
+  hash. Never sweep unknown pages. Lost lock ownership cancels writes.
 
-- Carry the observed version on `ArchiveObjectInfo` and opened content. In
-  Azure, retain the ETag returned by both [listing paths][list]. Return the
-  ETag from the acknowledged [upload][put] or [block list commit][commit].
-  A later properties request could see somebody else's replacement.
-- Hash the bytes already passing through `ArchiveContentTransfer`. Keep the
-  existing xxHash128 for the manifest. For comparisons based solely on a
-  source digest, also compute SHA-256 during the same pass. Validate complete
-  consumption, length, source stability and successful close. Persist evidence
-  only after the final write succeeds. Staging blocks and the pre-commit
-  callback cannot establish success.
-- A complete comparison can also produce evidence. Bind it to the version of
-  the bytes actually read, using a conditional read against the listed
-  version. A timeout with an ambiguous outcome leaves the object unproven.
-- Store archive ID, layout, operation scope, provider identities, exact logical
-  and stored paths, effective policy and format settings, source fingerprint
-  and strength, projection and role, byte length, digests and target version.
-  Include the scheme version. Never persist credentials or signed URLs.
+## Per-object decisions
 
-Keep the SQLite scheduling journal disposable. Add independent immutable
-recovery records under the reserved `.yabt-tmp` namespace. Group records
-into bounded, checksummed pages indexed by folder and exact key. Use a
-small versioned root and a paged index with copy-on-write updates. Load
-only the ranges needed for the current work. A local `TemporaryIndex` may
-cache lookups. Losing it must not require reading all payloads again.
+1. Reopen the current root and policies. Rediscover the source and check
+   the complete folder namespace, including links, transitions and
+   duplicates. Within each validated folder, process missing independent
+   mirror files first. The disposable frontier still guides traversal.
+2. Open each current projected source once. Compute both digests and
+   retain spillable replay bytes for a possible replacement. Filesystem
+   size and modification time can miss edits, including inside ZIPs.
+   This choice also re-reads unchanged sources on later Azure backups.
+   A virtual filesystem may fetch those bytes from its own service.
+   Allow local scratch for the largest comparison in addition to any
+   ZIP materialization. A new large mirror file still streams to Azure.
+3. For an exact version and length, compare both current digests against
+   a trusted receipt or an authenticated regional row. No archive payload
+   GET or per-file HEAD is needed for ordinary covered blobs. Different
+   lengths establish a difference. Empty objects have one possible
+   payload. Hidden folder markers get an explicit properties check.
+4. Unknown or changed same-length versions require a conditional read,
+   even when the previous change manifest suggests an unchanged file.
+   Check the returned version, length and EOF, then compare actual bytes.
+   Refuse changed preconditions, truncated responses and exhausted budgets.
+   A successful comparison can establish new evidence under the lock.
+   Move a changed listed file only if its version still matches. Upload
+   the captured replacement create-only. No second source open is needed.
+5. Every ZIP role goes through the same shared current materialization.
+   Individual target proofs cannot complete a partial group. Keep source
+   failure gates, deferred removals, history and final publication intact.
+   Exclusive writers are required. Listing does not freeze a snapshot.
 
-Start with batches of up to 256 objects, 1 MiB of records or 30 seconds at
-object boundaries. Flush after a large object (initially 256 MiB), before
-controlled shutdown and at the end of a run. Measure these starting values.
-Do not charge an extra request per small file or rewrite a growing index
-for every batch. Keep single records and complete groups streamable.
+A dry run may consult receipts but cannot publish them. Its comparison
+downloads also consume a configured allowance. Backup with
+`--byte-for-byte` bypasses digest reuse. Verification never consults
+recovery pages. Explicit full verification and restore retain their own
+I/O behavior and are outside the comparison allowance. A pending
+invalidation marker still prevents a successful verification.
 
-Under the archive lock, create new pages first and conditionally advance
-the root last. A lost acknowledgement requires rereading the root. A crash
-can leave unreachable pages or committed objects without evidence. Only
-validated reachable records are eligible. A corrupt page, wrong scope or
-unsupported version invalidates the affected evidence. A checksum detects
-accidental corruption. The same trusted-writer assumption as for manifests
-applies. Conflicting writers or lost lock ownership stop the operation.
+## Existing seeds and transfer control
 
-Retain the last valid evidence generation across successful runs. Layer new
-records over it even when the previous change manifest is invalidated.
-Compact changed ranges and reclaim only proven unreachable generations
-after successful publication and history recovery. Existing manifest readers
-ignore this optional state. Deleting it sacrifices speed only.
+Use the [durable comparison allowance](azure-download-limit.md) before
+running an unattended seed. A zero-byte grant permits covered objects,
+new uploads and metadata operations, and blocks an unproven payload GET.
+The SDK reserves every comparison request including retries before sending.
+The summary reports source bytes compared, target payload bytes avoided,
+regional candidates and logical comparison requests before retries. The
+ledger holds cumulative reserved bytes and attempts. Neither is an invoice.
 
-## Decide per object
+An old progress file, a matching size, Azure MD5 metadata or an old block
+ID cannot establish a trusted SHA-256 digest. The separate
+[regional reader](regional-validation.md) can establish version-bound
+target evidence. To import a fully reconciled export, set the following
+trusted runtime options along with the provider's download allowance.
 
-Reopen the root and rediscover ancestors, policies and current immediate
-children. Validate duplicates, links, overlap and the entire work unit's
-namespace before mutation. Within that unit, prioritize missing independent
-payloads ahead of expensive comparisons. Keep transition dependencies and
-package consistency intact. Never complete a unit with outstanding checks.
+| Setting | Value |
+| --- | --- |
+| `Sync:RequireComparisonDownloadBudget` | `true` for unattended jobs |
+| `Sync:RegionalInventoryPath` | Absolute full NDJSON export path |
+| `Sync:RegionalInventoryKeyPath` | Absolute raw 32-byte HMAC key path |
+| `Sync:RegionalInventoryRunId` | Exact approved run GUID |
 
-1. If the current source revision and target version both match a valid
-   record, reuse its manifest entry after checking paths, settings, lengths
-   and projection. No source body, archive body or extra HEAD is required.
-2. With a matching target version and uncertain source, hash the current
-   source only. Capture the same read in private, spillable replay storage
-   for a mutating backup. On a digest and length match, rebuild the entry
-   using the current source fingerprint, including timestamp-only changes.
-   Otherwise upload that exact materialization after guarded historization.
-   Never reopen the source after comparison. Keep the one-object disk bound
-   for mirror comparisons and surface insufficient scratch space safely.
-3. Filesystem length and modification time are weak evidence. They can miss
-   edits preserving both. Default to source hashing for weak revisions during
-   recovery. Using ordinary incremental fingerprint semantics for these
-   files requires accepting that limitation explicitly. A virtual drive may
-   fetch source bytes from its own service even when Azure sends none.
-4. A missing target needs an upload. A changed version, absent record or
-   incomparable evidence requires fresh validation for that object. Never
-   let a weaker manifest shortcut override a known version mismatch. On a
-   race during validation or mutation, stop or rediscover the affected unit.
-   Guard writes, history copies and deletes with provider conditions.
-5. Reuse a ZIP group only after checking its full current input projection,
-   all roles and all target versions. A weak input makes a projection ID
-   weak. If a member needs reading or any role needs writing, check every
-   sibling against one shared materialization. A partial group stays
-   unfinished. Preserve the whole-package boundary for an interrupted ZIP.
-
-Recovery records never certify a completed archive. Retain all source error
-gates, deferred cleanup, final manifest publication and history recovery.
-The lock coordinates YABT writers. It cannot freeze the source or exclude
-an arbitrary external writer. Require exclusive archive mutation as today.
-
-Share version observations, conditional reads, bounded indexes and counters
-with restore and verify. Restore still validates the destination and commits
-through its own staging rules. Verification uses published state, never an
-unfinished backup as authority. Explicit `--byte-for-byte` bypasses reuse
-and reads both payloads. Dry runs and verification write no recovery state.
-
-## Existing archives and transfer control
-
-An old checkpoint cannot bind a present ETag to a past upload. Block IDs
-do not contain file digests. [Block list commits][commit] do not guarantee
-a service-computed whole-blob MD5. Do not generate receipts from names,
-sizes, timestamps, log messages or a listing alone.
-
-Before resuming an existing large seed, inventory missing evidence from
-metadata within an approved request budget. Either validate in bounded
-local batches or price a one-time reader in the storage region. That reader
-would use read-only access and conditional reads to return version-bound
-digests. Compare those with the fresh source and recheck target versions
-before accepting evidence. Account for compute, reads, tier retrieval and
-network costs first. There is no general zero-read migration.
-
-Track archive payload reads separately for comparison, history moves,
-restore and explicit verification. Also track source reads, metadata,
-requests and retries. For unattended recovery, require an explicit budget
-for unproven payload reads. Use a separate durable allowance tied to the
-job, independent of disposable receipts and SQLite. Reserve bytes before
-dispatch, including each retry. A missing or ambiguous allowance cannot
-grant fresh capacity after a crash. Stop safely before exceeding it. Report
-unresolved work without publishing success. This limits requested payload
-bytes, not the monetary bill for all services.
+An import always requires a budget. Keep files private and outside
+operation data. The importer validates LF framing, bounded records, unique
+keys, counts, scope and the entire HMAC before target initialization. It
+streams into a disposable disk index. This one-time input must be
+authenticated before the first write. A sample or partial file is refused.
+Only matching current versions participate, after current source discovery.
+Previously unknown target-only objects remain subject to normal cleanup
+rules. Remove the three inventory options together only after reconciling
+the import. Keep the independent budget requirement and ledger.
 
 ## Interrupted history moves
 
@@ -207,30 +173,23 @@ unresolved move.
   writes and reject incomplete proof. These tests do not establish live
   Azure authorization, latency or cost.
 
-## Implementation and offline acceptance
+## Offline acceptance
 
-1. Instrument the existing paths. Extend `AzureBlobProtocolFixture` to count
-   request types and response body bytes by purpose, including retry paths.
-   Reproduce the current repeated reads before changing the algorithm.
-2. Implement version capture, conditional operations and recovery pages.
-   Inject abrupt exits before commit, after commit, before root publication,
-   during compaction and after invalidating a previous successful manifest.
-   Delete local progress and verify independent recovery from trusted pages.
-3. Integrate the decision rules and work ordering. For unchanged covered
-   objects require zero archive payload GET bytes and zero extra per-object
-   HEADs. With one changed version, restrict fallback to that object or its
-   group. Test same-size replacements with preserved timestamps in mirror
-   and ZIP inputs, timestamp-only edits, lost responses, corrupt pages,
-   wrong binding, source errors, lock loss and partial ZIPs.
-4. Exercise repeated interruption, capped fallback, large history moves,
-   ordinary incremental backup, restore and full verification. Compare final
-   logical data and manifest coverage with a clean run. Preserve history.
-5. Extend the existing profiling scenarios with wide folders and increasing
-   payload sizes at fixed file count. Record time to first useful commit,
-   validation time, total time, bytes by purpose, calls, peak memory and
-   temporary disk usage. Assert work counts and transfer bounds in CI.
-   Report timings separately. No global payload pass or index rebuild may
-   gate independent pending work.
+- `AzureResumeTests` uses the real Azure SDK and a synthetic loopback
+  server. It covers interrupted mirror and ZIP publication, staged commit,
+  weak timestamps, empty folders, scoped import, changed versions, a
+  concurrent replacement, a blocked read, dry run and full verification.
+  With the configured zero allowance, covered files need zero payload GETs.
+- `RecoveryPagesTests` covers corruption, lost responses, lock loss,
+  interrupted publication, cleanup races, splits, byte and time limits.
+  The sequential 4,096-key case requires 16 root publications, at most
+  32 page writes, and just three page reads plus the root for both ends
+  of the tree after restart.
+- `AzureComparisonDownloadTests` covers competing requests, interrupted
+  streams, restarts, scope, missing state and SDK retries.
+- Regional tests exercise synthetic listings, If-Match, SHA-256 and
+  xxHash128, drift, ledger recovery, deadlines and stage gates.
+  These results do not predict live pCloud throughput or Azure charges.
 
 [list]: https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs
 [put]: https://learn.microsoft.com/en-us/rest/api/storageservices/put-blob

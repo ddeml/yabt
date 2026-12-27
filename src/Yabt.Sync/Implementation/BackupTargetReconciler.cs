@@ -108,7 +108,7 @@ internal sealed class BackupTargetReconciler
             cancellationToken.ThrowIfCancellationRequested();
             if (objectPaths.TryGetValue(desiredFolder, out var blockingObject))
             {
-                conflicts.Add(new(blockingObject, IsFolder: false));
+                conflicts.Add(new(blockingObject, IsFolder: false, targetFolder.Objects[blockingObject].Version));
                 targetFolder.Objects.Remove(blockingObject);
             }
 
@@ -139,7 +139,7 @@ internal sealed class BackupTargetReconciler
             if (objectPaths.TryGetValue(desiredFile, out var existingFile) &&
                 !string.Equals(existingFile, desiredFile, StringComparison.Ordinal))
             {
-                conflicts.Add(new(existingFile, IsFolder: false));
+                conflicts.Add(new(existingFile, IsFolder: false, targetFolder.Objects[existingFile].Version));
                 targetFolder.Objects.Remove(existingFile);
             }
         }
@@ -193,7 +193,7 @@ internal sealed class BackupTargetReconciler
                 await beforeWriteAsync(cancellationToken);
                 await (historizer ??
                     throw new YabtSyncException("A mutating backup requires destination historization."))
-                    .MoveObjectAsync(conflict.RelativePath, "Backup", cancellationToken);
+                    .MoveObjectAsync(conflict.RelativePath, "Backup", cancellationToken, conflict.Version);
                 _logger.ReportBackupObjectHistorized(conflict.RelativePath, reason, projection: previousManifestEntry?.Projection);
             }
             else if (verifyOnly)
@@ -276,7 +276,12 @@ internal sealed class BackupTargetReconciler
             normalizedRelativeFolderPrefix,
             ArchiveFolderMarkerFileNames.EmptyFolder);
         var emptyFolderMarkerKey = targetLayout.ToLiveObjectKey(emptyFolderMarkerPath);
-        if (await targetStore.ExistsAsync(emptyFolderMarkerKey, cancellationToken))
+        if (targetStore is IVersionedArchiveStore versioned)
+        {
+            var marker = await versioned.ObserveAsync(emptyFolderMarkerKey, cancellationToken);
+            if (marker is not null) { targetFolder.Objects.TryAdd(emptyFolderMarkerPath, marker); }
+        }
+        else if (await targetStore.ExistsAsync(emptyFolderMarkerKey, cancellationToken))
         {
             targetFolder.Objects.TryAdd(
                 emptyFolderMarkerPath,
@@ -382,7 +387,8 @@ internal sealed class BackupTargetReconciler
                         .MoveObjectAsync(
                         relativePath,
                         "Backup",
-                        cancellationToken);
+                        cancellationToken,
+                        targetFolder.Objects[relativePath].Version);
                     _logger.ReportBackupObjectHistorized(
                         relativePath,
                         historizationReason,

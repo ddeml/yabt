@@ -15,6 +15,7 @@ internal sealed class ArchiveBackupOperation
     IChangeManifestSerializer _changeManifestSerializer,
     IOptionsMonitor<YabtSyncOptions> _options,
     IOptionsMonitor<TemporaryContentOptions> _temporaryOptions,
+    ITemporaryContentFactory _temporaryContent,
     TimeProvider _timeProvider,
     ArchiveOperationContextFactory _contexts,
     ArchiveRootDocuments _rootDocuments,
@@ -24,6 +25,25 @@ internal sealed class ArchiveBackupOperation
     OperationProgressFactory _progressFactory
 )
 {
+    private static IEnumerable<ArchiveProjectedObject> PrioritizeMissing
+    (
+        IEnumerable<ArchiveProjectedObject> objects, TargetFolderState target
+    )
+    {
+        // TakeExisting removes entries as we go. Partition in one pass so
+        // those mutations cannot change the classification of an earlier key.
+        var pending = new List<ArchiveProjectedObject>();
+        foreach (var item in objects)
+        {
+            if (item.Projection is null && item.IsDirectSourceFile && !target.Objects.ContainsKey(item.RelativePath))
+            {
+                yield return item;
+            }
+            else { pending.Add(item); }
+        }
+        foreach (var item in pending) { yield return item; }
+    }
+
     internal async Task<SyncRunResult> RunBackupOperationAsync
     (
         SyncRunRequest request,
@@ -89,6 +109,20 @@ internal sealed class ArchiveBackupOperation
         _logger.LogTrace(nameof(ApplyProjectionAsync));
 
         await context.SourceStore.EnsureReadyAsync(cancellationToken);
+        var versioned = verifyOnly ? null : context.TargetStore as IVersionedArchiveStore;
+        var settings = _options.CurrentValue;
+        var requireBudget = settings.RequireComparisonDownloadBudget == true || settings.RegionalInventoryPath is not null;
+        if (!verifyOnly && requireBudget && versioned is null)
+        {
+            throw new YabtSyncException("The selected backup target cannot enforce a comparison download budget.");
+        }
+        using var backupScope = versioned?.BeginBackup(requireBudget);
+        using var manifestIndex = TemporaryIndex.Create();
+        using var inventory = !verifyOnly ? await RegionalInventory.OpenAsync
+        (
+            settings, manifestIndex, versioned?.OperationIdentity,
+            context.TargetDescriptor.ArchiveId, context.TargetDescriptor.Layout, cancellationToken
+        ) : null;
         if (writeChanges)
         {
             await context.TargetStore.InitializeAsync(cancellationToken);
@@ -128,7 +162,12 @@ internal sealed class ArchiveBackupOperation
             recoverInvalidManifest: writeChanges || byteForByte,
             cancellationToken);
         var previousChangeManifest = changeManifestLoad.Manifest;
-        using var manifestIndex = TemporaryIndex.Create();
+        using var pages = versioned is not null ? new RecoveryPages
+        (
+            versioned, BackupRecovery.Binding(context, versioned.OperationIdentity), _timeProvider, _logger
+        ) : null;
+        using var backupRecovery = versioned is null ? null :
+            new BackupRecovery(versioned, pages!, writeChanges, inventory, _temporaryContent, _logger);
         using var previousManifestEntries = manifestIndex.CreateDictionary<ArchiveChangeManifestEntry>();
         foreach (var entry in previousChangeManifest?.Entries ?? [])
         {
@@ -314,6 +353,7 @@ internal sealed class ArchiveBackupOperation
 
             if (!targetFolder.Objects.Remove(relativePath, out var targetObject) &&
                 ArchivePathRules.IsEmptyFolderMarker(relativePath) &&
+                versioned is null &&
                 !absentTargetFolders.Contains(ArchivePathRules.GetParentPrefix(relativePath)) &&
                 await context.TargetStore.ExistsAsync(
                     context.TargetDescriptor.Layout.ToLiveObjectKey(relativePath),
@@ -390,7 +430,9 @@ internal sealed class ArchiveBackupOperation
             if (targetObject is not null)
             {
                 previousManifestEntries.TryGetValue(relativePath, out var previousManifestEntry);
-                var comparison = await _contentTransfer.CompareProjectedObjectAsync(
+                var comparison = backupRecovery is not null ?
+                    await backupRecovery.CompareAsync(projectedObject, targetObject, byteForByte, currentCancellationToken) :
+                    await _contentTransfer.CompareProjectedObjectAsync(
                         projectedObject,
                         context.TargetStore,
                         targetObject,
@@ -438,7 +480,8 @@ internal sealed class ArchiveBackupOperation
                         .MoveObjectAsync(
                         relativePath,
                         "Backup",
-                        currentCancellationToken);
+                        currentCancellationToken,
+                        targetObject.Version);
                     _logger.ReportBackupObjectHistorized(
                         relativePath,
                         "replacement",
@@ -450,7 +493,8 @@ internal sealed class ArchiveBackupOperation
                         projectedObject,
                         relativePath,
                         currentCancellationToken,
-                        preparedContent);
+                        preparedContent,
+                        pages);
                     nextManifestEntries.Add(relativePath, manifestEntry);
                     _logger.ReportBackupObjectChanged(relativePath, projectedObject.Projection);
                 }
@@ -481,7 +525,7 @@ internal sealed class ArchiveBackupOperation
                 var manifestEntry = await _contentTransfer.UploadStagedProjectedObjectAsync
                 (
                     stagedStore, context.TargetDescriptor.Layout, projectedObject, relativePath,
-                    sourceLength, EnsureChangeManifestInvalidatedAsync, currentCancellationToken
+                    sourceLength, EnsureChangeManifestInvalidatedAsync, currentCancellationToken, pages: pages
                 );
                 summary.AddNew();
                 nextManifestEntries.Add(relativePath, manifestEntry);
@@ -514,7 +558,8 @@ internal sealed class ArchiveBackupOperation
                     projectedObject,
                     relativePath,
                     currentCancellationToken,
-                    preparedNewContent);
+                    preparedNewContent,
+                    pages);
                 nextManifestEntries.Add(relativePath, manifestEntry);
                 _logger.ReportBackupObjectAdded(
                     relativePath,
@@ -541,7 +586,9 @@ internal sealed class ArchiveBackupOperation
         {
             if (writeChanges && !byteForByte && !projectionGroup.SourceReadFailed)
             {
-                if (!projectionGroup.RequiresValidation)
+                // Versioned comparisons already opened every role of the
+                // shared materialization, even with a matching fingerprint.
+                if (!projectionGroup.RequiresValidation || backupRecovery is not null)
                 {
                     foreach (var matchedObject in projectionGroup.MatchedObjects)
                     {
@@ -806,6 +853,10 @@ internal sealed class ArchiveBackupOperation
                         );
                     RegisterProjectionGroups(unit.Objects, useKnownCounts: true);
                     var prioritizedObjects = packageProgress.PrepareUnit(unit);
+                    if (writeChanges && pages is not null)
+                    {
+                        prioritizedObjects = PrioritizeMissing(prioritizedObjects, targetFolders[unit.RelativePath]);
+                    }
                     await _targetReconciler.ApplyBackupRepresentationConflictsAsync
                     (
                         context.TargetStore, historizer, context.TargetDescriptor.Layout,
@@ -887,6 +938,17 @@ internal sealed class ArchiveBackupOperation
             CaptureSourceReadFailures(ex);
             desiredFolderPaths = new HashSet<string>(StringComparer.Ordinal);
         }
+        finally
+        {
+            if (writeChanges && pages is not null)
+            {
+                // A user cancellation may still publish an acknowledged batch
+                // while we own the lock. Losing ownership always stops writes.
+                using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(mutationLock!.LockLostToken);
+                shutdown.CancelAfter(TimeSpan.FromSeconds(30));
+                await pages.FlushAsync(cancellationToken.IsCancellationRequested ? shutdown.Token : cancellationToken);
+            }
+        }
 
         if (context.FormatHandler.ProjectsBesideSourceFolder &&
             rootBackupProjectionKey is null &&
@@ -966,6 +1028,7 @@ internal sealed class ArchiveBackupOperation
                 await historizer.CompleteAsync(cancellationToken);
             }
             progress?.CompleteOperation();
+            if (pages is not null) { await pages.PruneAsync(cancellationToken); }
         }
 
         sourceReadFailures = SyncFailureReporting.NormalizeFailures(sourceReadFailures);

@@ -19,7 +19,7 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
     private readonly Dictionary<string, string> _leases = new(StringComparer.Ordinal);
     private long _version;
 
-    public AzureBlobProtocolFixture()
+    public AzureBlobProtocolFixture(long? comparisonLimit = null)
     {
         Server = new ScriptedHttpServer(Handle);
         var serviceEndpoint = new Uri(Server.Endpoint, "testaccount");
@@ -29,6 +29,9 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                 $"AccountKey={Convert.ToBase64String(new byte[32])};BlobEndpoint={serviceEndpoint}",
             ContainerName = "archive",
             Prefix = "scope",
+            ComparisonDownloadLimitBytes = comparisonLimit,
+            ComparisonDownloadJobId = comparisonLimit is null ? null : Guid.NewGuid(),
+            ComparisonDownloadLedger = comparisonLimit is null ? null : Path.Combine(ProgressDirectory.FullName, "ledger"),
             Retry = new AzureBlobRetryOptions { MaximumRetries = 0 },
         };
         Store = new
@@ -43,10 +46,18 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                 new Dictionary<string, string?> { ["Sync:ProgressDirectory"] = ProgressDirectory.FullName }
             ).Build()
         );
+        if (comparisonLimit.HasValue)
+        {
+            Ledger = new(options, Store.OperationIdentity);
+            File.WriteAllBytes(options.ComparisonDownloadLedger!, Ledger.Format(0, 0));
+        }
     }
 
     public ScriptedHttpServer Server { get; }
     public AzureBlobObjectStore Store { get; }
+    internal AzureComparisonDownloadLedger? Ledger { get; }
+    internal bool BareListVersions { get; init; }
+    internal string[] Keys => _blobs.Keys.Select(name => name["scope/".Length..]).ToArray();
     internal DirectoryInfo ProgressDirectory { get; } = Directory.CreateTempSubdirectory();
     public int UncommittedBlockLimit { get; init; } = 100_000;
     public Func<HttpTestRequest, HttpTestResponse?>? Intercept { get; set; }
@@ -262,7 +273,7 @@ internal sealed class AzureBlobProtocolFixture : IAsyncDisposable
                 (
                     "Properties",
                     new XElement("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
-                    new XElement("Etag", blob.ETag),
+                    new XElement("Etag", BareListVersions ? blob.ETag.Trim('"') : blob.ETag),
                     new XElement("Content-Length", blob.VirtualLength ?? blob.Bytes.Length),
                     new XElement("Content-Type", "application/octet-stream"),
                     new XElement("BlobType", "BlockBlob")

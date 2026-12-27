@@ -13,7 +13,8 @@ namespace Yabt.Tests;
 /// </summary>
 public sealed class ScriptedHttpServer : IAsyncDisposable
 {
-    private const int MaximumRequestBytes = 1024 * 1024;
+    // Accommodate one default Azure staged block on loopback.
+    private const int MaximumRequestBytes = 8 * 1024 * 1024;
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _shutdown = new(TimeSpan.FromMinutes(1));
     private readonly ConcurrentQueue<HttpTestRequest> _requests = new();
