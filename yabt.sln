@@ -46,6 +46,9 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "docs", "docs", "{BDA4E899-0
 		docs\plan-memory-results.json = docs\plan-memory-results.json
 		docs\incremental-resume-measurements.md = docs\incremental-resume-measurements.md
 		docs\incremental-resume-results.json = docs\incremental-resume-results.json
+		docs\backup-resume-validation.md = docs\backup-resume-validation.md
+		docs\azure-download-limit.md = docs\azure-download-limit.md
+		docs\regional-validation.md = docs\regional-validation.md
 		docs\yabt-policy-format.md = docs\yabt-policy-format.md
 		docs\manifest-format.md = docs\manifest-format.md
 		docs\storage-layout.md = docs\storage-layout.md
@@ -94,6 +97,9 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yabt.WebDav.Tests", "tests\Yabt.WebDav.Tests\Yabt.WebDav.Tests.csproj", "{8DC847DA-1FB7-4B04-9A40-9AE2D7EB9F6E}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E-EAC7-C090-1BA3-A61EC2A24D84}"
+	ProjectSection(SolutionItems) = preProject
+		tools\Initialize-AzureComparisonDownloadLedger.ps1 = tools\Initialize-AzureComparisonDownloadLedger.ps1
+	EndProjectSection
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "linux-acceptance", "linux-acceptance", "{0F7172C8-7884-482D-AD22-9D7C60361D2A}"
 	ProjectSection(SolutionItems) = preProject
@@ -122,6 +128,10 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "synology-acceptance", "syno
 	EndProjectSection
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yabt.Profiling", "tools\Yabt.Profiling\Yabt.Profiling.csproj", "{E8D66188-2579-4A63-A781-EF51CB7A5CB9}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yabt.RegionalValidation", "tools\Yabt.RegionalValidation\Yabt.RegionalValidation.csproj", "{B81CEAFF-E30C-4F58-8A31-E8D4765733AF}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yabt.RegionalValidation.Tests", "tests\Yabt.RegionalValidation.Tests\Yabt.RegionalValidation.Tests.csproj", "{75E86410-CE7A-4834-8ED2-2D237B3B04DE}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -221,6 +231,14 @@ Global
 		{E8D66188-2579-4A63-A781-EF51CB7A5CB9}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{E8D66188-2579-4A63-A781-EF51CB7A5CB9}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{E8D66188-2579-4A63-A781-EF51CB7A5CB9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B81CEAFF-E30C-4F58-8A31-E8D4765733AF}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B81CEAFF-E30C-4F58-8A31-E8D4765733AF}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B81CEAFF-E30C-4F58-8A31-E8D4765733AF}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B81CEAFF-E30C-4F58-8A31-E8D4765733AF}.Release|Any CPU.Build.0 = Release|Any CPU
+		{75E86410-CE7A-4834-8ED2-2D237B3B04DE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{75E86410-CE7A-4834-8ED2-2D237B3B04DE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{75E86410-CE7A-4834-8ED2-2D237B3B04DE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{75E86410-CE7A-4834-8ED2-2D237B3B04DE}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -230,6 +248,7 @@ Global
 		{862545BA-EE39-4945-8A60-FB40BC48F501} = {C92C132C-6018-4E38-B71B-4F9C64E3D9D7}
 		{6DB32EB6-A817-4B7A-A373-00E8E4D2BE39} = {C92C132C-6018-4E38-B71B-4F9C64E3D9D7}
 		{E8D66188-2579-4A63-A781-EF51CB7A5CB9} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
+		{B81CEAFF-E30C-4F58-8A31-E8D4765733AF} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 		{0F7172C8-7884-482D-AD22-9D7C60361D2A} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 		{13C95C81-DAE0-4B6F-AD69-36FC1F4777A6} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 		{AE242A70-F542-4DDC-A49F-03CF4D545A60} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}

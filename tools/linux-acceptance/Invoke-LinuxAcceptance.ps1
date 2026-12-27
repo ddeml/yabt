@@ -43,7 +43,8 @@ function Get-AcceptanceSummary {
     $expectedProjects = @(
         'Yabt.Common.Tests', 'Yabt.Core.Tests', 'Yabt.Metadata.Tests',
         'Yabt.FileSystem.Tests', 'Yabt.Format.Mirror.Tests', 'Yabt.Format.Zip.Tests',
-        'Yabt.Sync.Tests', 'Yabt.AzureBlob.Tests', 'Yabt.WebDav.Tests', 'Yabt.Cli.Tests'
+        'Yabt.Sync.Tests', 'Yabt.AzureBlob.Tests', 'Yabt.WebDav.Tests', 'Yabt.Cli.Tests',
+        'Yabt.RegionalValidation.Tests'
     )
     $issues = [Collections.Generic.List[string]]::new()
     $rows = [Collections.Generic.List[object]]::new()
