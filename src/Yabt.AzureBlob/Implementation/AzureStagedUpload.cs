@@ -24,7 +24,7 @@ internal static class AzureStagedUpload
         return blockSize;
     }
 
-    internal static async Task UploadAsync
+    internal static async Task<ETag> UploadAsync
     (
         BlockBlobClient blob,
         Stream content,
@@ -102,7 +102,7 @@ internal static class AzureStagedUpload
         {
             throw new InvalidDataException("Azure staging changed during upload. Check for another writer.");
         }
-        await blob.CommitBlockListAsync
+        var committed = await blob.CommitBlockListAsync
         (
             blockIds,
             new CommitBlockListOptions
@@ -113,5 +113,6 @@ internal static class AzureStagedUpload
             },
             cancellationToken
         );
+        return committed.Value.ETag;
     }
 }

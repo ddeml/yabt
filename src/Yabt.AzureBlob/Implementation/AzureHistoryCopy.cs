@@ -35,12 +35,19 @@ internal sealed class AzureHistoryCopy
         await ContinueAsync(pending.Move, pending.Version, cancellationToken, recovering: true);
     }
 
-    public async Task MoveAsync(string sourceKey, string destinationKey, CancellationToken cancellationToken)
+    public async Task MoveAsync
+    (
+        string sourceKey, string destinationKey, CancellationToken cancellationToken, string? expectedVersion = null
+    )
     {
         _logger.LogTrace(nameof(MoveAsync));
         var source = Client(_context, sourceKey);
         var destination = Client(_context, destinationKey);
         var properties = await ReadSourceAsync(source, cancellationToken);
+        if (expectedVersion is not null && AzureBlobObjectStore.CanonicalVersion(properties.ETag) != expectedVersion)
+        {
+            throw new InvalidDataException("The Azure history source changed since its listing.");
+        }
         if (properties.ContentLength <= SynchronousLimit)
         {
             var copyOptions = CopyOptions(properties, properties.Metadata);

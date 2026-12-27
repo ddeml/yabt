@@ -1,4 +1,6 @@
+using Azure;
 using Azure.Core;
+using Azure.Core.Pipeline;
 using Azure.Storage.Blobs;
 using Yabt.Common;
 
@@ -23,7 +25,41 @@ internal sealed class AzureBlobContainerClientFactory(TokenCredential credential
     public BlobContainerClient Create(AzureBlobObjectStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        AzureComparisonDownloadLedger.ValidateSettings(options);
+        return Create(options, options.CreateClientOptions());
+    }
 
+    internal BlobClient CreateComparisonClient
+    (
+        AzureBlobObjectStoreContext context,
+        string blobName,
+        string operationIdentity,
+        long expectedLength,
+        ETag version
+    )
+    {
+        var options = context.Options;
+        if (!options.HasComparisonDownloadBudget)
+        {
+            return context.ContainerClient.GetBlobClient(blobName);
+        }
+
+        // Keep the reservation policy on this read's entire SDK pipeline.
+        // The returned stream can issue new requests long after the first
+        // response, including from a different execution context.
+        var ledger = new AzureComparisonDownloadLedger(options, operationIdentity);
+        var clientOptions = options.CreateClientOptions();
+        clientOptions.Transport = HttpClientTransport.Shared;
+        clientOptions.AddPolicy
+        (
+            new AzureComparisonDownloadPolicy(ledger, expectedLength, version),
+            HttpPipelinePosition.PerRetry
+        );
+        return Create(options, clientOptions).GetBlobClient(blobName);
+    }
+
+    private BlobContainerClient Create(AzureBlobObjectStoreOptions options, BlobClientOptions clientOptions)
+    {
         var containerName = options.GetEffectiveContainerName();
         if (string.IsNullOrWhiteSpace(containerName))
         {
@@ -41,7 +77,7 @@ internal sealed class AzureBlobContainerClientFactory(TokenCredential credential
             return new BlobContainerClient(
                 options.ConnectionString,
                 containerName,
-                options.CreateClientOptions());
+                clientOptions);
         }
 
         if (serviceUri is null)
@@ -56,7 +92,7 @@ internal sealed class AzureBlobContainerClientFactory(TokenCredential credential
         return new BlobServiceClient(
             serviceUri,
             _credential,
-            options.CreateClientOptions()).GetBlobContainerClient(containerName);
+            clientOptions).GetBlobContainerClient(containerName);
     }
 
     private static void ValidateServiceUri(Uri serviceUri)

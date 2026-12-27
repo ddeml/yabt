@@ -23,14 +23,50 @@ internal sealed class AzureBlobObjectStore
     TimeProvider _timeProvider,
     ITemporaryContentFactory _temporaryContentFactory,
     IConfiguration? _configuration = null
-) : IArchiveMutableObjectStore, IObjectStoreOperationIdentity, IStagedObjectStore, IArchiveMoveRecovery
+) : IVersionedArchiveStore, IArchiveMoveRecovery
 {
     private readonly object _contextLock = new();
     private AzureBlobObjectStoreContext? _context;
+    private AzureBlobObjectStoreContext? _backup;
+
+    public IDisposable BeginBackup(bool requireDownloadBudget = false)
+    {
+        _logger.LogTrace(nameof(BeginBackup));
+        lock (_contextLock)
+        {
+            if (_backup is not null) { throw new InvalidOperationException("A backup is already active."); }
+            var context = GetContext();
+            if (requireDownloadBudget && !context.Options.HasComparisonDownloadBudget)
+            {
+                throw new YabtAzureBlobException("An explicit Azure comparison download budget is required.");
+            }
+            AzureComparisonDownloadLedger.Validate(context.Options, OperationIdentity);
+            _backup = context;
+            return new BackupScope(this);
+        }
+    }
+
+    private sealed class BackupScope(AzureBlobObjectStore _store) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (_store._contextLock) { _store._backup = null; }
+        }
+    }
 
     public long MinimumStagedUploadLength => AzureStagedUpload.DefaultBlockSize;
 
-    public async Task UploadStagedAsync
+    public Task UploadStagedAsync
+    (
+        string key, Stream content, long expectedLength, string contentType,
+        IReadOnlyDictionary<string, string> metadata, Func<CancellationToken, Task> beforeCommit,
+        CancellationToken cancellationToken = default
+    ) => UploadStagedVersionedAsync
+    (
+        key, content, expectedLength, contentType, metadata, beforeCommit, cancellationToken
+    );
+
+    public async Task<string> UploadStagedVersionedAsync
     (
         string key,
         Stream content,
@@ -47,12 +83,13 @@ internal sealed class AzureBlobObjectStore
         {
             var context = GetContext();
             var blob = context.ContainerClient.GetBlockBlobClient(GetBlobName(context, normalizedKey));
-            await AzureStagedUpload.UploadAsync
+            var committed = await AzureStagedUpload.UploadAsync
             (
                 blob, content, expectedLength, contentType, metadata, beforeCommit,
                 _temporaryContentFactory, AzureStagedUpload.DefaultBlockSize, cancellationToken,
                 _configuration?["Sync:ProgressDirectory"]
             );
+            return CanonicalVersion(committed);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -132,7 +169,13 @@ internal sealed class AzureBlobObjectStore
         }
     }
 
-    public async Task UploadAsync
+    public Task UploadAsync
+    (
+        string key, Stream content, string contentType, IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken = default
+    ) => UploadVersionedAsync(key, content, contentType, metadata, cancellationToken);
+
+    public async Task<string> UploadVersionedAsync
     (
         string key,
         Stream content,
@@ -165,13 +208,90 @@ internal sealed class AzureBlobObjectStore
                 TransferOptions = context.UploadTransferOptions,
             };
 
-            await blob.UploadAsync(content, uploadOptions, cancellationToken);
+            var committed = await blob.UploadAsync(content, uploadOptions, cancellationToken);
+            return CanonicalVersion(committed.Value.ETag);
         }
         catch (Exception ex)
         {
             throw new YabtAzureBlobException(
                 $"Upload failed for Azure Blob object '{normalizedKey}'.",
                 ex);
+        }
+    }
+
+    internal static string CanonicalVersion(ETag? tag)
+    {
+        var value = tag?.ToString();
+        if (value is { Length: >= 2 } && value[0] == '"' && value[^1] == '"') { value = value[1..^1]; }
+        if (string.IsNullOrEmpty(value) || value == "*" ||
+            value.Any(c => c is < '!' or > '~' or '"'))
+        {
+            throw new InvalidDataException("Expected a single strong Azure blob version.");
+        }
+        return $"\"{value}\"";
+    }
+
+    public async Task<ArchiveObjectInfo?> ObserveAsync(string key, CancellationToken cancellationToken)
+    {
+        _logger.LogTrace(nameof(ObserveAsync));
+        var blob = GetBlobClient(GetContext(), NormalizeObjectKey(key));
+        try
+        {
+            var properties = (await blob.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
+            return new(key, properties.ContentLength, properties.LastModified, Version: CanonicalVersion(properties.ETag));
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404 &&
+            (ex.ErrorCode == "BlobNotFound" ||
+            ex.GetRawResponse()?.Headers.TryGetValue("x-ms-error-code", out var code) == true && code == "BlobNotFound"))
+        {
+            return null;
+        }
+    }
+
+    public async Task<ArchiveObjectContent> OpenComparisonAsync
+    (
+        string key, string version, long length, CancellationToken cancellationToken
+    )
+    {
+        _logger.LogTrace(nameof(OpenComparisonAsync));
+        var context = GetContext();
+        var normalizedKey = NormalizeObjectKey(key);
+        var tag = new ETag(version);
+        if (length < 0 || CanonicalVersion(tag) != version)
+        {
+            throw new InvalidDataException("Invalid Azure comparison binding.");
+        }
+        if (length == 0)
+        {
+            var observed = await ObserveAsync(normalizedKey, cancellationToken);
+            if (observed?.Version != version || observed.ContentLength != 0)
+            {
+                throw new InvalidDataException("The Azure empty object changed since listing.");
+            }
+            return new(Stream.Null, Version: version);
+        }
+        var blob = _containerClientFactory.CreateComparisonClient
+        (
+            context, GetBlobName(context, normalizedKey), OperationIdentity, length, tag
+        );
+        var options = new BlobDownloadOptions
+        {
+            Conditions = new BlobRequestConditions { IfMatch = tag },
+            Range = new HttpRange(0, length),
+        };
+        var download = (await blob.DownloadStreamingAsync(options, cancellationToken)).Value;
+        try
+        {
+            if (CanonicalVersion(download.Details.ETag) != version || download.Details.ContentLength != length)
+            {
+                throw new InvalidDataException("The Azure comparison response differs from the listed version.");
+            }
+            return new(download.Content, Version: version);
+        }
+        catch
+        {
+            await download.Content.DisposeAsync();
+            throw;
         }
     }
 
@@ -200,7 +320,8 @@ internal sealed class AzureBlobObjectStore
                     details.ContentType,
                 details.Metadata.Count == 0 ?
                     null :
-                    new Dictionary<string, string>(details.Metadata, StringComparer.Ordinal)
+                    new Dictionary<string, string>(details.Metadata, StringComparer.Ordinal),
+                Version: details.ETag == default ? null : CanonicalVersion(details.ETag)
             );
         }
         catch (Exception ex)
@@ -397,7 +518,8 @@ internal sealed class AzureBlobObjectStore
                         key,
                         blob.Properties.ContentLength,
                         blob.Properties.LastModified,
-                        ToContentHash(blob.Properties.ContentHash)
+                        ToContentHash(blob.Properties.ContentHash),
+                        Version: CanonicalVersion(blob.Properties.ETag)
                     ));
             }
 
@@ -442,10 +564,16 @@ internal sealed class AzureBlobObjectStore
                     key,
                     blob.Properties.ContentLength,
                     blob.Properties.LastModified,
-                    ToContentHash(blob.Properties.ContentHash)
+                    ToContentHash(blob.Properties.ContentHash),
+                    Version: CanonicalVersion(blob.Properties.ETag)
                 ));
         }
     }
+
+    public Task MoveVersionAsync
+    (
+        string source, string destination, string version, CancellationToken cancellationToken
+    ) => MoveAsync(GetContext(), NormalizeObjectKey(source), NormalizeObjectKey(destination), cancellationToken, version);
 
     public async Task MoveAsync
     (
@@ -577,14 +705,15 @@ internal sealed class AzureBlobObjectStore
         AzureBlobObjectStoreContext context,
         string source,
         string destination,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string? expectedVersion = null
     )
     {
         _logger.LogTrace(nameof(MoveAsync));
         _logger.LogAzureBlobObjectMove(source, destination);
 
         await new AzureHistoryCopy(context, _containerClientFactory, _timeProvider, _logger)
-            .MoveAsync(source, destination, cancellationToken);
+            .MoveAsync(source, destination, cancellationToken, expectedVersion);
     }
 
     public async Task CheckPendingMoveAsync
@@ -663,6 +792,9 @@ internal sealed class AzureBlobObjectStore
 
         lock (_contextLock)
         {
+            // A reload cannot change the destination, credentials or allowance
+            // midway through one archive lock. The next operation sees new options.
+            if (_backup is not null) { return _backup; }
             var options = _options.CurrentValue;
             if (_context is null || !ReferenceEquals(_context.Options, options))
             {

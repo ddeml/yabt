@@ -21,6 +21,21 @@ public sealed class AzureBlobObjectStoreOptions
     public string? Prefix { get; init; }
 
     /// <summary>
+    /// Absolute path of an explicitly initialized local comparison download ledger.
+    /// All three comparison download settings must be specified together.
+    /// </summary>
+    public string? ComparisonDownloadLedger { get; init; }
+
+    /// <summary>Maximum cumulative payload bytes requested for backup comparisons.</summary>
+    public long? ComparisonDownloadLimitBytes { get; init; }
+
+    /// <summary>Stable job identity across retries and restarts.</summary>
+    public Guid? ComparisonDownloadJobId { get; init; }
+
+    internal bool HasComparisonDownloadBudget => ComparisonDownloadLedger is not null ||
+        ComparisonDownloadLimitBytes.HasValue || ComparisonDownloadJobId.HasValue;
+
+    /// <summary>
     /// Maximum number of Azure Blob upload subtransfers that may run in parallel.
     /// Default is <c>5</c>.
     /// </summary>

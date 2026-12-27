@@ -1,4 +1,5 @@
 using System.Text;
+using Azure;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Yabt.AzureBlob.Implementation;
@@ -319,7 +320,7 @@ public sealed class AzureStagedUploadTests
     private static Task UnexpectedCommit(CancellationToken _) =>
         throw new AssertFailedException("Validation cannot begin after a failed read or a length mismatch.");
 
-    private static Task UploadSmallBlocksAsync
+    private static Task<ETag> UploadSmallBlocksAsync
     (
         AzureBlobProtocolFixture fixture,
         Stream source,

@@ -7,5 +7,6 @@ public sealed record ArchiveObjectInfo
     DateTimeOffset? LastModifiedUtc = default,
     string? ContentHash = default,
     string? ChangeFingerprint = default,
-    ArchiveProjectionProvenance? Projection = default
+    ArchiveProjectionProvenance? Projection = default,
+    string? Version = default
 );
