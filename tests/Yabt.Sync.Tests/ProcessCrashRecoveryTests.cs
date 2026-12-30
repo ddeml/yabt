@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Yabt.Core.Models;
+using Yabt.Metadata;
 using Yabt.Sync.Tests.Implementation;
 
 namespace Yabt.Sync.Tests;
@@ -9,6 +10,73 @@ namespace Yabt.Sync.Tests;
 [TestClass]
 public sealed class ProcessCrashRecoveryTests
 {
+    [TestMethod]
+    public async Task RecoveryPointSurvivesProcessTerminationBetweenHistoryMoveAndReplacement()
+    {
+        const string scenario = "backup-history";
+        const string payload = "live/" + BackupCrashRecoveryScenario.PayloadPath;
+        const string original = "first committed content";
+        const string replacement = "updated again during downtime";
+        using var fixture = await CrashRecoveryFixture.CreateAsync(recoveryPoints: true);
+        var token = Guid.NewGuid().ToString("N");
+        await File.WriteAllTextAsync(Path.Combine(fixture.RootPath, "worker-token"), token);
+        await fixture.WriteSourceAsync(payload, original);
+        await fixture.WriteSourceAsync("live/keep.txt", "shared");
+        var baseline = await fixture.BackupAsync();
+        Assert.IsTrue(baseline.Completed, baseline.Message);
+        Assert.IsNotNull(baseline.PointId);
+
+        await fixture.WriteSourceAsync(payload, "never committed");
+        await CrashRecoveryProcess.KillAtGateAsync(fixture, scenario, token);
+
+        var live = CrashRecoveryFixture.PathFor(fixture.ArchiveRoot, payload);
+        var marker = Path.Combine(fixture.ArchiveRoot, ArchiveChangeManifest.InvalidationMarkerFileName);
+        Assert.IsFalse(File.Exists(Path.Combine(fixture.RootPath, "crash-finally")));
+        Assert.IsTrue(File.Exists(marker));
+        Assert.IsFalse(File.Exists(live));
+        var occurrence = Directory.EnumerateDirectories(Path.Combine(fixture.ArchiveRoot, "hist")).Single();
+        CrashRecoveryFixture.AssertText(occurrence, BackupCrashRecoveryScenario.PayloadPath, original);
+        await Assert.ThrowsExactlyAsync<YabtSyncException>(() => fixture.RestoreAsync());
+        var interrupted = await ListAsync();
+        CollectionAssert.AreEqual(new[] { baseline.PointId }, interrupted);
+        await AssertRestoredAsync(baseline.PointId, "during-gap", original);
+        Assert.IsTrue(File.Exists(marker));
+        Assert.IsFalse(File.Exists(live));
+
+        await fixture.WriteSourceAsync(payload, replacement);
+        var resumed = await CrashRecoveryProcess.ResumeAsync(fixture, scenario, token);
+        Assert.AreEqual(1, resumed.GetProperty("progressResumedCount").GetInt32());
+        Assert.IsFalse(File.Exists(marker));
+        CrashRecoveryFixture.AssertText(fixture.ArchiveRoot, payload, replacement);
+        CrashRecoveryFixture.AssertText(occurrence, BackupCrashRecoveryScenario.PayloadPath, original);
+        var completed = await ListAsync();
+        Assert.HasCount(2, completed);
+        var next = completed.Single(id => id != baseline.PointId);
+        await AssertRestoredAsync(baseline.PointId, "old-after-resume", original);
+        await AssertRestoredAsync(next, "new-after-resume", replacement);
+
+        async Task<string[]> ListAsync()
+        {
+            await using var services = fixture.CreateServices();
+            var catalog = services.GetRequiredService<IRecoveryPointCatalog>();
+            return await catalog.ListAsync(fixture.SourceRoot).Select(info => info.Id).ToArrayAsync();
+        }
+
+        async Task AssertRestoredAsync(string id, string folder, string expected)
+        {
+            var destination = Path.Combine(fixture.RootPath, folder);
+            await using var services = fixture.CreateServices();
+            var restored = await services.GetRequiredService<IArchiveSynchronizer>().RestoreAsync
+            (
+                new(fixture.SourceRoot, DestinationRoot: destination, PointId: id)
+            );
+            Assert.IsTrue(restored.Completed, restored.Message);
+            Assert.AreEqual(id, restored.PointId);
+            CrashRecoveryFixture.AssertText(destination, payload, expected);
+            CrashRecoveryFixture.AssertText(destination, "live/keep.txt", "shared");
+        }
+    }
+
     [TestMethod]
     public async Task CrashAfterHistoryMoveRejectsIncompleteArchiveAndPreservesAnInterveningWrite()
     {

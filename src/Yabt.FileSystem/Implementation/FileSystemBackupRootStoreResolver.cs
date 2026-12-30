@@ -13,6 +13,7 @@ internal sealed class FileSystemBackupRootStoreResolver
 ) : IBackupRootStoreResolver, ISourceRootObjectStoreResolver
 {
     public string StoreKind => FileSystemObjectStoreKind.Value;
+    public bool SupportsRecoveryPoints => true;
 
     public IObjectStore ResolveStore
     (

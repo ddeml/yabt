@@ -155,6 +155,10 @@ internal sealed class ArchiveBackupOperation
             cancellationToken = operationCancellation.Token;
         }
 
+        if (writeChanges && context.SupportsRecoveryPoints && context.TargetDescriptor.RecoveryPoints != true)
+        {
+            await PointFiles.RejectProtectedTargetAsync(context.TargetStore, cancellationToken);
+        }
         var changeManifestFileName = ArchiveManifestStore.GetChangeManifestFileName(
             context.TargetDescriptor.ChangeManifestCompression);
         using var changeManifestLoad = await _manifests.ReadChangeManifestAsync(
@@ -211,13 +215,19 @@ internal sealed class ArchiveBackupOperation
                     sourceReadFailure.InnerException ?? sourceReadFailure));
             }
         }
+        using var pointEvidence = writeChanges && context.TargetDescriptor.RecoveryPoints == true ?
+            manifestIndex.CreateDictionary<PointEntry>() : null;
+        var pointWriter = pointEvidence is null ? null : new PointWriter(
+            mutableTargetStore!, context.TargetDescriptor, pointEvidence, _temporaryContent, _timeProvider);
+        string? publishedPoint = null;
         var historizer = mutableTargetStore is null ?
             null :
             new ArchiveHistorizer(
                 mutableTargetStore,
                 context.TargetDescriptor.Layout,
                 _timeProvider.GetUtcNow(),
-                _logger);
+                _logger,
+                pointWriter?.Locations);
         if (historizer is not null)
         {
             await historizer.InspectRecoveryStateAsync(cancellationToken);
@@ -225,6 +235,7 @@ internal sealed class ArchiveBackupOperation
 
         var rootDescriptorExists = false;
         var rootDescriptorNeedsWrite = false;
+        BackupRootDocument? targetRootDocument = null;
         if (context.SourceDocument is not null)
         {
             rootDescriptorExists = await context.TargetStore.ExistsAsync(
@@ -232,13 +243,18 @@ internal sealed class ArchiveBackupOperation
                 cancellationToken);
             if (rootDescriptorExists)
             {
-                var targetRootDocument = await _rootDocuments.ReadStoredRootDocumentAsync(
+                targetRootDocument = await _rootDocuments.ReadStoredRootDocumentAsync(
                     context.TargetStore,
                     "Target",
                     cancellationToken);
                 ArchiveRootDocuments.ValidateRootDescriptorManifestEvidence(
                     previousChangeManifest,
                     targetRootDocument);
+                if (targetRootDocument.Descriptor.RecoveryPoints == true &&
+                    context.SourceDescriptor.RecoveryPoints != true)
+                {
+                    throw new YabtSyncException("A recovery point archive cannot be downgraded by backup.");
+                }
                 if (!string.Equals(
                         context.SourceDocument.Descriptor.ArchiveId,
                         targetRootDocument.Descriptor.ArchiveId,
@@ -265,6 +281,12 @@ internal sealed class ArchiveBackupOperation
             {
                 rootDescriptorNeedsWrite = true;
             }
+        }
+
+        if (pointWriter is not null)
+        {
+            byteForByte = !await pointWriter.PrepareAsync(
+                previousChangeManifest, targetRootDocument, byteForByte, cancellationToken);
         }
 
         if (context.TargetStore is IArchiveMoveRecovery recovery)
@@ -437,7 +459,7 @@ internal sealed class ArchiveBackupOperation
                         context.TargetStore,
                         targetObject,
                         previousManifestEntry,
-                        byteForByte,
+                        byteForByte || pointWriter?.MatchesTarget(relativePath, targetObject) == false,
                         prepareChangedContent: writeChanges,
                         currentCancellationToken);
                 await using var preparedContent = comparison.PreparedContent;
@@ -1027,6 +1049,20 @@ internal sealed class ArchiveBackupOperation
             {
                 await historizer.CompleteAsync(cancellationToken);
             }
+            if (pointWriter is not null)
+            {
+                using var stored = await _manifests.ReadChangeManifestAsync(
+                    context.TargetStore, recoverInvalidManifest: false, cancellationToken);
+                var root = await _rootDocuments.ReadStoredRootDocumentAsync(
+                    context.TargetStore, "Recovery point", cancellationToken);
+                if (stored.InvalidationMarkerExists || stored.Manifest is null ||
+                    stored.Manifest.ManifestHash != nextChangeManifest.ManifestHash ||
+                    !root.ContentEquals(context.SourceDocument))
+                {
+                    throw new YabtSyncException("Recovery point requires a confirmed complete live manifest and descriptor.");
+                }
+                publishedPoint = await pointWriter.PublishAsync(stored.Manifest, root, cancellationToken);
+            }
             progress?.CompleteOperation();
             if (pages is not null) { await pages.PruneAsync(cancellationToken); }
         }
@@ -1110,7 +1146,8 @@ internal sealed class ArchiveBackupOperation
             summary.NewCount,
             summary.ChangedCount,
             summary.ExtraCount,
-            summary.UnchangedCount
+            summary.UnchangedCount,
+            PointId: publishedPoint
         );
     }
 

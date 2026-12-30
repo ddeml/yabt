@@ -243,6 +243,20 @@ overhead would not produce a net storage saving. Exclude YABT metadata,
 `.yabt-empty` , reference files, manifests, and provider plumbing from
 deduplication.
 
+## Recovery Points
+
+Schema 2 with `recoveryPoints: true` opts a full filesystem root into the
+[recovery point catalog](docs/recovery-points.md). Require a nonempty live
+prefix separate from history and `.yabt-points`. Keep schema 1 as the default.
+The first point requires full comparison and target read-back. Record
+validated payload locations before moving any live file or subtree. Publish
+the immutable commit last under the writer lock. Only committed roots define
+points. Preserve legacy history, interrupted work and all dependencies.
+Never infer older points from timestamp folders. Refuse history compaction,
+schema downgrade and restore into a protected archive. Keep historical
+restore read-only on the physical archive and validate the point's own
+descriptor, full manifest and opened bytes. No retention deletion is enabled.
+
 ## Archive Root Metadata
 
 The archive root should contain a human-readable descriptor named:

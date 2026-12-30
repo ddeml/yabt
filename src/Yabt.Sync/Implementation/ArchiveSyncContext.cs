@@ -15,5 +15,6 @@ internal sealed record ArchiveSyncContext
     BackupRootDocument? SourceDocument,
     FolderPolicy Policy,
     IArchiveFormatHandler FormatHandler,
-    ArchiveSourceLocation SourceLocation
+    ArchiveSourceLocation SourceLocation,
+    bool SupportsRecoveryPoints = false
 );

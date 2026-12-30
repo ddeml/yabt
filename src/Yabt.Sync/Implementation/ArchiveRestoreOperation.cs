@@ -16,6 +16,7 @@ internal sealed class ArchiveRestoreOperation
     IOptionsMonitor<TemporaryContentOptions> _temporaryOptions,
     ArchiveOperationContextFactory _contexts,
     ArchiveRootDocuments _rootDocuments,
+    RecoveryPointCatalog _points,
     RestorePlanner _planner,
     RestoreReconciler _reconciler,
     RestoreExecutor _executor,
@@ -49,9 +50,10 @@ internal sealed class ArchiveRestoreOperation
         var context = await _contexts.CreateRestoreContextAsync(request, cancellationToken);
         var restoreTarget = _restoreDestinationFactory.Create(request.DestinationRoot);
         var destinationStore = restoreTarget.Store;
+        var physicalStore = context.ArchiveStore;
         using var temporaryStorage = TemporaryStorageValidation.BeginOperation(path =>
             _locationResolver.ValidateTemporaryStorageLocations(
-                path, context.SourceLocation, context.ArchiveStore, restoreTarget));
+                path, context.SourceLocation, physicalStore, restoreTarget));
         TemporaryStorageValidation.ValidateDirectory(_temporaryOptions.CurrentValue.GetEffectiveTemporaryDirectory());
         using var temporaryIndexOperation = TemporaryIndex.BeginOperation(_temporaryOptions.CurrentValue);
         _locationResolver.ValidateRestoreLocations(
@@ -63,11 +65,12 @@ internal sealed class ArchiveRestoreOperation
         {
             await recovery.CheckPendingMoveAsync(canResume: null, cancellationToken);
         }
-        using var changeManifestLoad = await _manifests.ReadChangeManifestAsync(
-            context.ArchiveStore,
-            recoverInvalidManifest: false,
-            cancellationToken);
-        var changeManifest = changeManifestLoad.Manifest ??
+        using var point = request.PointId is null ? null :
+            await _points.OpenAsync(context, request.PointId, cancellationToken);
+        using var live = point is not null ? null : await _manifests.ReadChangeManifestAsync(
+            physicalStore, recoverInvalidManifest: false, cancellationToken);
+        if (point is not null) { context = context with { ArchiveStore = point.View }; }
+        var changeManifest = point?.Manifest ?? live?.Manifest ??
             throw new YabtSyncException(
                 "Restore requires a valid live change manifest created by a successful backup.");
         context = await _rootDocuments.LoadArchiveRootDocumentAsync(
@@ -168,6 +171,7 @@ internal sealed class ArchiveRestoreOperation
 
         if (mutationLock is not null)
         {
+            await PointFiles.RejectProtectedTargetAsync(destinationStore, cancellationToken);
             var preflightLayout = destinationLayout;
             if (context.ArchiveDocument is not null)
             {

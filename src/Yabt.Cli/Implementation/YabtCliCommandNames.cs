@@ -7,6 +7,7 @@ internal static class YabtCliCommandNames
     public const string Backup = "backup";
     public const string SyncAlias = "sync";
     public const string Restore = "restore";
+    public const string Points = "points";
     public const string VerifyRestore = "verify-restore";
     public const string Scan = "scan";
     public const string Verify = "verify";
@@ -18,6 +19,7 @@ internal static class YabtCliCommandNames
     {
         Backup,
         Restore,
+        Points,
         VerifyRestore,
         Scan,
         Verify,

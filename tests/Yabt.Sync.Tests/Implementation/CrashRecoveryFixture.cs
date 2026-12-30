@@ -30,7 +30,7 @@ internal sealed class CrashRecoveryFixture(string rootPath) : IDisposable
 
     public string ScratchRoot => Path.Combine(RootPath, "scratch");
 
-    public static async Task<CrashRecoveryFixture> CreateAsync()
+    public static async Task<CrashRecoveryFixture> CreateAsync(bool recoveryPoints = false)
     {
         var token = Guid.NewGuid().ToString("N");
         var fixture = new CrashRecoveryFixture(Path.Combine(Path.GetTempPath(), DirectoryPrefix + token))
@@ -55,14 +55,15 @@ internal sealed class CrashRecoveryFixture(string rootPath) : IDisposable
         var descriptor = new BackupRootDescriptor
         (
             BackupRootDescriptor.ExpectedDocumentType,
-            BackupRootDescriptor.ExpectedSchemaVersion,
+            recoveryPoints ? BackupRootDescriptor.RecoveryPointSchemaVersion : BackupRootDescriptor.ExpectedSchemaVersion,
             "crash-recovery-" + token,
             new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero),
-            ArchiveLayout.Default,
+            recoveryPoints ? new("live", "hist") : ArchiveLayout.Default,
             [store],
             RootRole: "source",
             DefaultStoreId: store.Id,
-            ChangeManifestCompression: "none"
+            ChangeManifestCompression: "none",
+            RecoveryPoints: recoveryPoints ? true : null
         );
         var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
         await fixture.WriteSourceAsync

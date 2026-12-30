@@ -11,6 +11,7 @@ internal sealed class CommandRunner
     IArchiveSynchronizer _archiveSynchronizer,
     IRestorePathVerifier _restorePathVerifier,
     IHistoryDeduplicator _historyDeduplicator,
+    IRecoveryPointCatalog _recoveryPointCatalog,
     ILogger<CommandRunner> _logger,
     LogFileStartup _logFileStartup,
     LogFilePathGuard _logFilePathGuard
@@ -84,6 +85,7 @@ internal sealed class CommandRunner
             var archiveCommand = command switch
             {
                 YabtCliCommandNames.Deduplicate => CreateDeduplicateCommand(),
+                YabtCliCommandNames.Points => CreatePointsCommand(),
                 YabtCliCommandNames.VerifyRestore => CreateVerifyRestoreCommand(),
                 _ => CreateArchiveCommand(command),
             };
@@ -93,31 +95,89 @@ internal sealed class CommandRunner
         return rootCommand;
     }
 
+    private static Argument<string> CreateSourceRootArgument() => new("source-root")
+    {
+        Description = "Folder to use as the command root.",
+        DefaultValueFactory = _ => Directory.GetCurrentDirectory(),
+    };
+
+    private static Option<string?> CreateTargetStoreIdOption() => new("--target-store-id")
+    {
+        Description = "Archive store id from the root descriptor.",
+    };
+
+    private Command CreatePointsCommand()
+    {
+        _logger.LogTrace(nameof(CreatePointsCommand));
+
+        var sourceRootArgument = CreateSourceRootArgument();
+        var targetStoreIdOption = CreateTargetStoreIdOption();
+        var command = new Command
+        (
+            YabtCliCommandNames.Points,
+            GetCommandDescription(YabtCliCommandNames.Points)
+        )
+        {
+            Arguments = { sourceRootArgument },
+            Options = { targetStoreIdOption },
+        };
+        command.SetAction(async (parseResult, cancellationToken) =>
+        {
+            var sourceRoot = parseResult.GetValue(sourceRootArgument) ?? Directory.GetCurrentDirectory();
+            var targetStoreId = parseResult.GetValue(targetStoreIdOption);
+            await EnsureFileLoggingStartedAsync
+            (
+                YabtCliCommandNames.Points,
+                sourceRoot,
+                targetStoreId,
+                destinationRoot: null,
+                cancellationToken
+            );
+            var points = _recoveryPointCatalog.ListAsync(sourceRoot, targetStoreId, cancellationToken);
+            Console.WriteLine("Point ID\tCompleted UTC\tObjects");
+            await foreach (var point in points)
+            {
+                Console.WriteLine(FormattableString.Invariant
+                (
+                    $"{point.Id}\t{point.CompletedUtc.UtcDateTime:O}\t{point.ObjectCount}"
+                ));
+            }
+            return 0;
+        });
+
+        return command;
+    }
+
     private Command CreateArchiveCommand(string commandName)
     {
         _logger.LogTrace(nameof(CreateArchiveCommand));
 
-        var sourceRootArgument = new Argument<string>("source-root")
-        {
-            Description = "Folder to use as the command root.",
-            DefaultValueFactory = _ => Directory.GetCurrentDirectory(),
-        };
+        var sourceRootArgument = CreateSourceRootArgument();
         var dryRunOption = new Option<bool>("--dry-run")
         {
             Description = "Plan the operation without writing changes.",
         };
-        var targetStoreIdOption = new Option<string?>("--target-store-id")
+        var targetStoreIdOption = CreateTargetStoreIdOption();
+        var pointOption = new Option<string?>("--point")
         {
-            Description = "Archive store id from the root descriptor.",
+            Description = "Restore the complete recovery point with this ID from 'yabt points'.",
+            Arity = ArgumentArity.ExactlyOne,
         };
+        pointOption.Validators.Add(result =>
+        {
+            if (result.Tokens.Count != 1 || string.IsNullOrWhiteSpace(result.Tokens[0].Value))
+            {
+                result.AddError("--point requires exactly one nonempty recovery point ID.");
+            }
+        });
         var byteForByteOption = new Option<bool>("--byte-for-byte")
         {
             Description = "Compare full file contents instead of using metadata fingerprints.",
         };
         var destinationRootOption = new Option<string?>("--destination-root")
         {
-            Description = "Filesystem folder to reconcile to the restored live state; " +
-                "relative paths use the current working directory.",
+            Description = "Filesystem folder to reconcile to the selected archive state. " +
+                "Relative paths use the current working directory.",
             Required = true,
         };
         var replaceRootDescriptorOption = new Option<bool>("--replace-root-descriptor")
@@ -148,6 +208,7 @@ internal sealed class CommandRunner
         {
             command.Options.Add(destinationRootOption);
             command.Options.Add(replaceRootDescriptorOption);
+            command.Options.Add(pointOption);
         }
 
         command.SetAction(async (parseResult, cancellationToken) =>
@@ -161,23 +222,26 @@ internal sealed class CommandRunner
                 null;
             var replaceRootDescriptor = commandName == YabtCliCommandNames.Restore &&
                 parseResult.GetValue(replaceRootDescriptorOption);
+            var pointId = commandName == YabtCliCommandNames.Restore ?
+                parseResult.GetValue(pointOption) :
+                null;
             await EnsureFileLoggingStartedAsync(
                 commandName,
                 sourceRoot,
                 targetStoreId,
                 destinationRoot,
                 cancellationToken);
-            return await RunArchiveCommandAsync
+            var request = new SyncRunRequest
             (
-                commandName,
                 sourceRoot,
                 dryRun,
                 targetStoreId,
                 byteForByte,
                 destinationRoot,
                 replaceRootDescriptor,
-                cancellationToken
+                pointId
             );
+            return await RunArchiveCommandAsync(commandName, request, cancellationToken);
         });
 
         return command;
@@ -310,26 +374,12 @@ internal sealed class CommandRunner
     private async Task<int> RunArchiveCommandAsync
     (
         string commandName,
-        string sourceRoot,
-        bool dryRun,
-        string? targetStoreId,
-        bool byteForByte,
-        string? destinationRoot,
-        bool replaceRootDescriptor,
+        SyncRunRequest request,
         CancellationToken cancellationToken
     )
     {
         _logger.LogTrace(nameof(RunArchiveCommandAsync));
 
-        var request = new SyncRunRequest
-        (
-            sourceRoot,
-            dryRun,
-            targetStoreId,
-            byteForByte,
-            destinationRoot,
-            replaceRootDescriptor
-        );
         var result = commandName switch
         {
             YabtCliCommandNames.Backup => await _archiveSynchronizer.BackupAsync(request, cancellationToken),
@@ -342,6 +392,17 @@ internal sealed class CommandRunner
         };
 
         Console.WriteLine(result.Message);
+        if (result.Completed && result.PointId is { } id)
+        {
+            if (commandName == YabtCliCommandNames.Backup && !request.DryRun)
+            {
+                Console.WriteLine($"Published recovery point {id}");
+            }
+            if (commandName == YabtCliCommandNames.Restore)
+            {
+                Console.WriteLine($"Selected recovery point {id}");
+            }
+        }
         return result.Completed ? 0 : 1;
     }
 
@@ -351,6 +412,7 @@ internal sealed class CommandRunner
         {
             YabtCliCommandNames.Backup => "Back up a folder to the archive.",
             YabtCliCommandNames.Restore => "Restore from an archive.",
+            YabtCliCommandNames.Points => "List completed recovery points for restore --point.",
             YabtCliCommandNames.VerifyRestore =>
                 "Compare a restored filesystem folder with its original source byte-for-byte.",
             YabtCliCommandNames.Scan => "Scan a folder for future synchronization planning.",

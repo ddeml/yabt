@@ -67,11 +67,11 @@ rebuildable from durable metadata and object-store contents.
 
 ## CLI
 
-`backup` , live `restore` , archive `verify` , restore-path `verify-restore` ,
-and history-only `deduplicate` are implemented. The default backup and archive
-verify comparison uses the durable change manifest and metadata fingerprints to
-avoid reading unchanged file contents. Use `--byte-for-byte` when a full archive
-content comparison is required:
+`backup`, `points`, live and historical `restore`, archive `verify`, restore-path
+`verify-restore` and history-only `deduplicate` are implemented. Backup and
+archive verification normally use the durable change manifest and metadata
+fingerprints to avoid reading unchanged file contents. Use
+`--byte-for-byte` for a full archive content comparison.
 
 ```console
 yabt backup <source-root>
@@ -79,6 +79,8 @@ yabt backup <source-root> --byte-for-byte
 yabt verify <source-root>
 yabt verify <source-root> --byte-for-byte
 yabt restore <source-root> --destination-root <filesystem-folder>
+yabt points <source-root>
+yabt restore <source-root> --point <id> --destination-root <filesystem-folder>
 yabt restore <source-root> --destination-root <filesystem-folder> --dry-run
 yabt restore <source-root> --destination-root <filesystem-folder> --byte-for-byte
 yabt restore <source-root> --destination-root <filesystem-folder> --replace-root-descriptor
@@ -182,7 +184,12 @@ storage, stopping a command can therefore take time. Preparation remains
 cancellable, and cancellation prevents the next mutation from starting.
 Completed writes remain safe checkpoints for the next run.
 
-Restore reads the current logical live branch from the selected archive store.
+By default, restore reads the current live branch. Filesystem archives can
+opt in to [immutable recovery points](docs/recovery-points.md) using root
+schema 2 with `recoveryPoints: true` and a separate, nonempty live prefix.
+Each successful backup publishes a complete point. History deduplication
+is disabled for these archives. Existing schema 1 roots keep their behavior.
+
 The `source-root` must be the folder containing `.yabt-root.json` ; use
 `--target-store-id` when that descriptor contains multiple stores. Restore
 validates the live change manifest, reverses nested ZIP projections from their

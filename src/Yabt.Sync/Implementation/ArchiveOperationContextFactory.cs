@@ -36,6 +36,10 @@ internal sealed class ArchiveOperationContextFactory
         _logger.LogTrace(nameof(CreateContextAsync));
 
         ArgumentNullException.ThrowIfNull(request);
+        if (request.PointId is not null)
+        {
+            throw new YabtSyncException("Only restore can select a recovery point.");
+        }
         var sourceLocation = await _locationResolver.LocateSourceAsync
         (
             request.SourceRoot,
@@ -48,6 +52,13 @@ internal sealed class ArchiveOperationContextFactory
         {
             throw new YabtSyncException(
                 $"No object store resolver is registered for store kind '{targetStoreConfiguration.Kind}'.");
+        }
+
+        if (sourceDescriptor.RecoveryPoints == true &&
+            (!sourceLocation.SelectionPrefix.IsRoot || !targetStoreResolver.SupportsRecoveryPoints))
+        {
+            throw new YabtSyncException(
+                "Recovery points require a full descriptor root and a target supporting atomic history moves.");
         }
 
         var targetStore = targetStoreResolver.ResolveStore
@@ -81,14 +92,16 @@ internal sealed class ArchiveOperationContextFactory
             sourceLocation.Root.Document,
             policy,
             formatHandler,
-            sourceLocation
+            sourceLocation,
+            targetStoreResolver.SupportsRecoveryPoints
         );
     }
 
     internal async Task<RestoreContext> CreateRestoreContextAsync
     (
         SyncRunRequest request,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool listingPoints = false
     )
     {
         _logger.LogTrace(nameof(CreateRestoreContextAsync));
@@ -109,6 +122,12 @@ internal sealed class ArchiveOperationContextFactory
         {
             throw new YabtSyncException(
                 $"No object store resolver is registered for store kind '{archiveStoreConfiguration.Kind}'.");
+        }
+
+        if ((listingPoints || request.PointId is not null) &&
+            (!archiveStoreResolver.SupportsRecoveryPoints || sourceLocation.Root.Descriptor.RecoveryPoints != true))
+        {
+            throw new YabtSyncException("Reading points requires a point-enabled descriptor and target.");
         }
 
         return new

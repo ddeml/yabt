@@ -163,6 +163,10 @@ internal sealed class FileSystemArchiveLocationResolver
             ToNativePath(source.Root.RootPath, ObjectPath.Parse(source.Root.Descriptor.Layout.HistPrefix)),
             ToNativePath(source.Root.RootPath, ObjectPath.Parse(ArchiveInternalFolderNames.TemporaryUploads)),
         };
+        if (source.Root.Descriptor.RecoveryPoints == true)
+        {
+            forbiddenRoots.Add(ToNativePath(source.Root.RootPath, ObjectPath.Parse(BackupRootDescriptor.RecoveryPointPrefix)));
+        }
         if (targetStore is ILocalObjectStore localArchive)
         {
             forbiddenRoots.Add(localArchive.RootPath);

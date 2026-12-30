@@ -8,7 +8,8 @@ public sealed record SyncRunResult
     int ChangedCount = default,
     int ExtraCount = default,
     int UnchangedCount = default,
-    IReadOnlyList<SyncItemFailure>? Failures = default
+    IReadOnlyList<SyncItemFailure>? Failures = default,
+    string? PointId = null
 )
 {
     public int FailedCount => Failures?.Count ?? 0;

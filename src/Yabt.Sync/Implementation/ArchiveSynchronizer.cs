@@ -60,7 +60,7 @@ internal sealed class ArchiveSynchronizer
 
         using var configurationWarnings = ConfigurationWarnings.BeginOperation();
         ArgumentNullException.ThrowIfNull(request);
-        return await (direction switch
+        var result = await (direction switch
         {
             ArchiveOperationDirection.Backup => _backup.RunBackupOperationAsync(
                 request,
@@ -70,6 +70,8 @@ internal sealed class ArchiveSynchronizer
                 cancellationToken),
             _ => throw new ArgumentOutOfRangeException(nameof(direction), direction, null),
         });
+        return result.Completed && direction == ArchiveOperationDirection.Restore ?
+            result with { PointId = request.PointId } : result;
     }
 
     public Task<SyncRunResult> ScanAsync

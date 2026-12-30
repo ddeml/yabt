@@ -34,6 +34,8 @@ public static class YabtSyncServiceCollectionExtensions
         services.AddSingleton<IncrementalRestoreOperation>();
         services.AddSingleton<ArchiveOperationContextFactory>();
         services.AddSingleton<ArchiveRootDocuments>();
+        services.AddSingleton<RecoveryPointCatalog>();
+        services.AddSingleton<IRecoveryPointCatalog>(provider => provider.GetRequiredService<RecoveryPointCatalog>());
         services.AddSingleton<RestorePlanner>();
         services.AddSingleton<RestoreReconciler>();
         services.AddSingleton<RestoreExecutor>();

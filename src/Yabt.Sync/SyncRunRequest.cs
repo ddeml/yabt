@@ -7,5 +7,6 @@ public sealed record SyncRunRequest
     string? TargetStoreId = default,
     bool ByteForByte = default,
     string? DestinationRoot = default,
-    bool ReplaceRootDescriptor = default
+    bool ReplaceRootDescriptor = default,
+    string? PointId = null
 );

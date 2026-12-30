@@ -64,6 +64,7 @@ internal sealed class IncrementalRestoreOperation
         cancellationToken = operationCancellation?.Token ?? cancellationToken;
         if (mutationLock is not null)
         {
+            await PointFiles.RejectProtectedTargetAsync(target.Store, cancellationToken);
             var currentLayout = layout;
             if (context.ArchiveDocument is not null)
             {

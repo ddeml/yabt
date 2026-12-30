@@ -11,6 +11,33 @@ namespace Yabt.Metadata.Tests;
 public sealed class JsonBackupRootSerializerTests
 {
     [TestMethod]
+    [DataRow(1, "live", "hist")]
+    [DataRow(2, "", "hist")]
+    [DataRow(2, ".YABT-points/data", "hist")]
+    [DataRow(2, "live", ".yabt-points")]
+    public async Task RecoveryPointsRequireAnExplicitSchemaAndSeparatePrefixes(int schema, string live, string history)
+    {
+        var descriptor = CreateDescriptor(schema) with { RecoveryPoints = true, Layout = new(live, history) };
+        using var buffer = new MemoryStream();
+        await Assert.ThrowsAsync<YabtMetadataException>(() => CreateSerializer().WriteAsync(descriptor, buffer));
+    }
+
+    [TestMethod]
+    public async Task RecoveryPointDescriptorRoundTripsWithoutAnUnknownPropertyWarning()
+    {
+        var warnings = new List<string>();
+        var serializer = CreateSerializer(warnings);
+        var descriptor = CreateDescriptor(2) with { RecoveryPoints = true, Layout = new("live", "hist") };
+        using var buffer = new MemoryStream();
+        await serializer.WriteAsync(descriptor, buffer);
+        buffer.Position = 0;
+        var restored = await serializer.ReadAsync(buffer);
+        Assert.IsTrue(restored.RecoveryPoints);
+        Assert.AreEqual(2, restored.SchemaVersion);
+        Assert.IsEmpty(warnings);
+    }
+
+    [TestMethod]
     public async Task WriteAndReadAsyncRoundTripsStoreConfigSectionPath()
     {
         const string configSectionPath = "ObjectStores:MainAzure";

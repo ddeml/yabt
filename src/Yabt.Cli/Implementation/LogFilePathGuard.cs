@@ -105,6 +105,7 @@ internal sealed class LogFilePathGuard(IBackupRootLocator _backupRootLocator)
     private static bool CommandUsesArchiveDescriptor(string commandName) => commandName is
         YabtCliCommandNames.Backup or
         YabtCliCommandNames.Restore or
+        YabtCliCommandNames.Points or
         YabtCliCommandNames.Verify or
         YabtCliCommandNames.Deduplicate;
 

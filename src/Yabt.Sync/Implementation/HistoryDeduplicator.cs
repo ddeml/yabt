@@ -60,6 +60,10 @@ internal sealed class HistoryDeduplicator
                 archiveRootPath,
                 cancellationToken);
             var descriptor = rootLocation.Descriptor;
+            if (descriptor.RecoveryPoints == true)
+            {
+                throw new YabtSyncException("History deduplication is disabled for recovery point archives.");
+            }
             ValidateLayout(descriptor.Layout);
             var historyPrefix = ArchiveLayout.NormalizeObjectKey(descriptor.Layout.HistPrefix);
 
@@ -71,10 +75,8 @@ internal sealed class HistoryDeduplicator
                     "History deduplication tiny-file maximum bytes must not be negative.");
             }
 
-            var targetStore = ResolveTargetStore(
-                descriptor,
-                rootLocation.RootPath,
-                request.TargetStoreId);
+            var selected = GetTargetStoreConfiguration(descriptor, request.TargetStoreId);
+            var targetStore = ResolveTargetStore(selected, rootLocation.RootPath);
             using var temporaryStorage = TemporaryStorageValidation.BeginOperation
             (
                 path => _locationResolver.ValidateTemporaryStorageLocations(path, source: null, targetStore)
@@ -102,6 +104,10 @@ internal sealed class HistoryDeduplicator
                     cancellationToken,
                     mutationLock.LockLostToken);
             var operationCancellationToken = operationCancellation?.Token ?? cancellationToken;
+            if (_storeResolvers[selected.Kind].SupportsRecoveryPoints)
+            {
+                await PointFiles.RejectProtectedTargetAsync(targetStore, operationCancellationToken);
+            }
             if (targetStore is IArchiveMoveRecovery recovery)
             {
                 await recovery.CheckPendingMoveAsync(canResume: null, operationCancellationToken);
@@ -272,14 +278,12 @@ internal sealed class HistoryDeduplicator
 
     private IObjectStore ResolveTargetStore
     (
-        BackupRootDescriptor descriptor,
-        string descriptorRootPath,
-        string? requestedStoreId
+        BackupRootStore targetStoreConfiguration,
+        string descriptorRootPath
     )
     {
         _logger.LogTrace(nameof(ResolveTargetStore));
 
-        var targetStoreConfiguration = GetTargetStoreConfiguration(descriptor, requestedStoreId);
         if (!_storeResolvers.TryGetValue(targetStoreConfiguration.Kind, out var resolver))
         {
             throw new YabtSyncException(

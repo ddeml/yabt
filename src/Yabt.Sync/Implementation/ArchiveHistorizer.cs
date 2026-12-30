@@ -12,7 +12,8 @@ internal sealed class ArchiveHistorizer
     IArchiveMutableObjectStore _store,
     ArchiveLayout _layout,
     DateTimeOffset historicalTimestamp,
-    ILogger _logger
+    ILogger _logger,
+    PointLocations? _locations = null
 )
 {
     private static readonly IReadOnlyDictionary<string, string> EmptyMetadata =
@@ -66,6 +67,10 @@ internal sealed class ArchiveHistorizer
             cancellationToken);
         try
         {
+            if (_locations is not null)
+            {
+                await _locations.BeforeMoveAsync(sourceKey, destinationKey, false, cancellationToken);
+            }
             if (expectedVersion is not null && _store is IVersionedArchiveStore versioned)
             {
                 await versioned.MoveVersionAsync(sourceKey, destinationKey, expectedVersion, cancellationToken);
@@ -127,6 +132,10 @@ internal sealed class ArchiveHistorizer
             cancellationToken);
         try
         {
+            if (_locations is not null)
+            {
+                await _locations.BeforeMoveAsync(sourcePrefix, destinationPrefix, true, cancellationToken);
+            }
             await _store.MoveFolderAsync(
                 sourcePrefix,
                 destinationPrefix,

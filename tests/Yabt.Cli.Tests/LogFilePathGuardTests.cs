@@ -27,7 +27,9 @@ public sealed class LogFilePathGuardTests
     }
 
     [TestMethod]
-    public async Task EnsureOutsideOperationRootsRejectsLogInsideFilesystemArchive()
+    [DataRow(YabtCliCommandNames.Verify)]
+    [DataRow(YabtCliCommandNames.Points)]
+    public async Task EnsureOutsideOperationRootsRejectsLogInsideFilesystemArchive(string command)
     {
         var commandRoot = GetTestRoot("source");
         var archiveRoot = GetTestRoot("archive");
@@ -36,7 +38,7 @@ public sealed class LogFilePathGuardTests
         var exception = await Assert.ThrowsExactlyAsync<YabtCliException>(() =>
             guard.EnsureOutsideOperationRootsAsync(
                 Path.Combine(archiveRoot, "run.log"),
-                YabtCliCommandNames.Verify,
+                command,
                 commandRoot,
                 targetStoreId: null,
                 destinationRoot: null,

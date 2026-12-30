@@ -217,7 +217,8 @@ internal sealed class JsonBackupRootSerializer : IBackupRootSerializer
             throw new YabtMetadataException("Backup root JSON has an unexpected document type.");
         }
 
-        if (descriptor.SchemaVersion != BackupRootDescriptor.ExpectedSchemaVersion)
+        if (descriptor.SchemaVersion != (descriptor.RecoveryPoints == true ?
+            BackupRootDescriptor.RecoveryPointSchemaVersion : BackupRootDescriptor.ExpectedSchemaVersion))
         {
             throw new YabtMetadataException("Backup root JSON has an unsupported schema version.");
         }
@@ -246,6 +247,14 @@ internal sealed class JsonBackupRootSerializer : IBackupRootSerializer
         try
         {
             _ = ArchiveLayout.NormalizeObjectKey(descriptor.Layout.LivePrefix);
+            if (descriptor.RecoveryPoints == true &&
+                (descriptor.Layout.LivePrefix.Length == 0 ||
+                ConflictsWithPoints(descriptor.Layout.LivePrefix) ||
+                ConflictsWithPoints(descriptor.Layout.HistPrefix)))
+            {
+                throw new YabtMetadataException(
+                    "Recovery points require a nonempty live prefix and a separate .yabt-points namespace.");
+            }
             if (ArchiveLayout.NormalizeObjectPrefix(descriptor.Layout.HistPrefix) is null)
             {
                 throw new YabtMetadataException(
@@ -340,6 +349,9 @@ internal sealed class JsonBackupRootSerializer : IBackupRootSerializer
             Stores = stores,
         };
     }
+
+    private static bool ConflictsWithPoints(string prefix) =>
+        string.Equals(prefix.Split('/')[0], BackupRootDescriptor.RecoveryPointPrefix, StringComparison.OrdinalIgnoreCase);
 
     private static void ValidateStoreToken(string? value, string description)
     {

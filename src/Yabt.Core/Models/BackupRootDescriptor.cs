@@ -15,9 +15,12 @@ public sealed record BackupRootDescriptor
     string? Name = default,
     string? DefaultStoreId = default,
     string? ChangeManifestCompression = default,
-    long? HistoryDeduplicationTinyFileMaximumBytes = default
+    long? HistoryDeduplicationTinyFileMaximumBytes = default,
+    bool? RecoveryPoints = default
 )
 {
     public const string ExpectedDocumentType = "yabt.backupRoot";
     public const int ExpectedSchemaVersion = 1;
+    public const int RecoveryPointSchemaVersion = 2;
+    public const string RecoveryPointPrefix = ".yabt-points";
 }

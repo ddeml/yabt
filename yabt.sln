@@ -49,6 +49,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "docs", "docs", "{BDA4E899-0
 		docs\backup-resume-validation.md = docs\backup-resume-validation.md
 		docs\azure-download-limit.md = docs\azure-download-limit.md
 		docs\regional-validation.md = docs\regional-validation.md
+		docs\recovery-points.md = docs\recovery-points.md
 		docs\yabt-policy-format.md = docs\yabt-policy-format.md
 		docs\manifest-format.md = docs\manifest-format.md
 		docs\storage-layout.md = docs\storage-layout.md
