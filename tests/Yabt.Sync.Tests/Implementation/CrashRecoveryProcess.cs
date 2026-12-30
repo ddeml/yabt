@@ -33,7 +33,7 @@ internal static class CrashRecoveryProcess
             {
                 Assert.Fail("The worker exited before its crash boundary. " + await output + await error);
             }
-            using var ready = JsonDocument.Parse(await File.ReadAllTextAsync(readyPath, timeout.Token));
+            using var ready = await ReadSignalAsync(readyPath, timeout.Token);
             Assert.AreEqual(scenario, ready.RootElement.GetProperty("scenario").GetString());
             var workerProcessId = ready.RootElement.GetProperty("processId").GetInt32();
             Assert.AreNotEqual(Environment.ProcessId, workerProcessId);
@@ -60,6 +60,20 @@ internal static class CrashRecoveryProcess
                 await Task.WhenAll(output, error).WaitAsync(TimeSpan.FromSeconds(30));
             }
             finally { worker?.Dispose(); }
+        }
+    }
+
+    private static async Task<JsonDocument> ReadSignalAsync(string path, CancellationToken token)
+    {
+        // Windows can expose the new name before the rename handle closes.
+        // Only retry ERROR_SHARING_VIOLATION within the existing gate timeout.
+        while (true)
+        {
+            try { return JsonDocument.Parse(await File.ReadAllTextAsync(path, token)); }
+            catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
+            {
+                await Task.Delay(25, token);
+            }
         }
     }
 
