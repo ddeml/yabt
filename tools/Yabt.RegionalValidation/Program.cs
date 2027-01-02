@@ -6,9 +6,11 @@ using System.Text.Json.Serialization;
 using Yabt.Common;
 using Yabt.RegionalValidation.Implementation;
 
-if (args is not (["init" or "status", _, _, _] or ["arm", _, _, _, _] or ["run", _, _, _, _, _, _]))
+if (args is ["probe-volume"]) { return await RegionalVolumeProbe.RunAsync(); }
+
+if (args is not (["init" or "status", _, _, _] or ["arm", _, _, _, _] or ["run", _, _, _, _, _, _, _]))
 {
-    Console.Error.WriteLine("init|status|arm|run PLAN LEDGER KEY [PERMIT | ATTEMPT SAS_FILE OUTPUT]");
+    Console.Error.WriteLine("probe-volume | init|status|arm|run PLAN LEDGER KEY [PERMIT | ATTEMPT NONCE SAS_FILE OUTPUT]");
     return 2;
 }
 
@@ -28,12 +30,13 @@ try
     if (args[0] == "arm")
     {
         var permit = JsonSerializer.Deserialize<RegionalPermit>(await ReadAsync(args[4], 64 << 10), json)!;
-        ledger.Arm(permit, TimeProvider.System.GetUtcNow());
+        ledger.Arm(permit, TimeProvider.System);
     }
     else if (args[0] == "run")
     {
         var attempt = int.Parse(args[4], CultureInfo.InvariantCulture);
-        var sas = Encoding.UTF8.GetString(await ReadAsync(args[5], 8192));
+        var nonce = Guid.ParseExact(args[5], "D");
+        var sas = Encoding.UTF8.GetString(await ReadAsync(args[6], 8192));
         using var cancellation = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
         using var client = new HttpClient(new SocketsHttpHandler
@@ -46,7 +49,7 @@ try
         });
         var result = await RegionalWorker.RunAsync
         (
-            ledger, attempt, key, sas, args[6], client, TimeProvider.System, cancellation.Token
+            ledger, attempt, nonce, key, sas, args[7], client, TimeProvider.System, cancellation.Token
         );
         Console.WriteLine(result);
     }

@@ -11,8 +11,9 @@ refuse() {
     exit 125
 }
 
-[ "$#" -eq 6 ] || refuse
+[ "$#" -eq 7 ] || refuse
 case "$4" in 1|2|3|4) ;; *) refuse ;; esac
+case "$5" in ''|*[!0-9a-f-]*) refuse ;; esac
 worker="$(dirname "$0")/Yabt.RegionalValidation.dll"
 
 # Only the worker reads credentials and authenticates the local ledger.
@@ -20,6 +21,10 @@ worker="$(dirname "$0")/Yabt.RegionalValidation.dll"
 status=$(timeout --signal=KILL 10s dotnet "$worker" status "$1" "$2" "$3" 2>/dev/null) || refuse
 case "$status" in
     *'"Phase":"armed",'*) ;;
+    *) refuse ;;
+esac
+case "$status" in
+    *"\"Nonce\":\"$5\""*) ;;
     *) refuse ;;
 esac
 case "$status" in

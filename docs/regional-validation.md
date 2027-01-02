@@ -15,7 +15,10 @@ copying or rolling it back. SQLite requires reliable locking, atomic commits
 and durable flushes. Use a single attached volume that meets these
 requirements. A transient container filesystem, a file synchronization
 service or an untested network mount is unsuitable. Allow temporary disk
-for a private file-count-dependent SQLite index too.
+for a private file-count-dependent SQLite index too. Run the synthetic
+[volume probe](regional-volume-probe.md) and independently qualify the
+actual storage. Bind that evidence via `LedgerStorageProof`. Require an
+independent record of the latest accepted ledger state to detect rollback.
 
 The worker cannot independently establish subscription credit, prices,
 identity ownership, deployment region or external termination. An operator
@@ -24,8 +27,12 @@ dispatch on the strength of the example files below. The applicable window
 is January 2027 in Berlin. Before *any* billable work do the following.
 
 1. Reconcile all previous attempts and delayed charges. Confirm renewed
-   credit, at least EUR 10 uncommitted after other obligations, unchanged
-   spending limit and an idle archive with no active or renewing writer.
+   credit, an unchanged spending limit and an idle archive with no
+   active or renewing writer. Before preflight require EUR 30 available
+   after other subscription costs through release. Before each permit,
+   subtract outstanding charges, forecast obligations and previous
+   reservations once. This net `UncommittedCreditEuro` must cover EUR 30
+   less the cumulative amount already reserved by this job.
    Confirm direct West Europe routing, Hot block blobs, no added retrieval
    fees and a read-only identity. Stop on any unknown cost.
 2. Record an explicit, conservative preflight reservation before metadata
@@ -36,14 +43,19 @@ is January 2027 in Berlin. Before *any* billable work do the following.
    option below for an interrupted upload with a reliable prior count
    and size. If a probe fails, keep the reservation. Never reset it.
    Reconcile the inventory with the original job before admitting a
-   changed scope.
+   changed scope. Record `PreflightStartedUtc` before the first billable
+   action. The 30-minute and 48-hour clocks both start there, including
+   gaps between attempts. Zero worker seconds for external preflight
+   does not stop these clocks.
 3. Independently arrange and test forced termination, with worker revival
    and platform retries disabled. Check it still terminates and frees the
    billable resources if the controller disappears. Record its reference,
    absolute cutoff, startup, teardown and platform billing granularity.
    Include resource reservations even if the worker never starts. Use
-   one Linux worker with at most two vCPUs and 4 GB of memory. Stop if
-   infrastructure requires an unbounded cost or time allowance.
+   one Linux worker with two vCPUs and 4 GiB of memory. Follow the
+   [independent shutdown procedure](regional-shutdown.md). Stop if
+   infrastructure requires an unbounded cost or time allowance. Obtain
+   separate approval before any billable infrastructure drill.
 4. Verify the archive ID and exact layout against the original job.
    Pin the current descriptor's quoted ETag. An unfinished initial seed
    may still lack its descriptor. Only in this case explicitly record
@@ -72,12 +84,14 @@ Supply paths to the CLI. Never place secret values on a command line.
 dotnet Yabt.RegionalValidation.dll init PLAN LEDGER KEY
 dotnet Yabt.RegionalValidation.dll status PLAN LEDGER KEY
 dotnet Yabt.RegionalValidation.dll arm PLAN LEDGER KEY PERMIT
-dotnet Yabt.RegionalValidation.dll run PLAN LEDGER KEY ATTEMPT SAS_FILE OUTPUT
+dotnet Yabt.RegionalValidation.dll run PLAN LEDGER KEY ATTEMPT NONCE SAS_FILE OUTPUT
 ```
 
 `init` is an explicit, one-time, create-only enrollment after preflight.
 It carries prior reservations into both budgets. Never repeat it for a
-missing ledger. `status` authenticates and prints aggregate reservations
+missing, stale or incompatible ledger. Old plans and permits lack the
+required release and storage evidence. Reconcile them externally.
+`status` authenticates and prints aggregate reservations
 and stage state without names or credentials. `arm` must succeed **before**
 provisioning. It durably charges the entire dispatch envelope upfront.
 A claim is consumed exactly once, even if the worker dies on startup.
@@ -85,14 +99,19 @@ Use `run` only inside the supervised worker. Do not retry an uncertain
 dispatch. Check the original attempt, external shutdown and ledger.
 An expired or interrupted launch keeps its entire reservation. A new
 attempt requires the old deadline to pass, confirmation of termination,
-a new permit, unique output path and adequate remaining budget.
+a new permit, unique output path and adequate remaining budget. Use a
+fresh nonzero GUID distinct from the run ID for each `Nonce`. Pass it in
+lowercase hyphenated form to the worker. Set `ReleasedNonce` to null for
+the first attempt. On later attempts require the previous nonce from
+independent release evidence and recheck all gates at or after the
+previous `ReleaseByUtc`.
 
 Build the Linux x64 image from the publish directory using the project's
 `Dockerfile` via `docker build -f`. The project includes
 `regional-watchdog.sh` in the publish directory. Pass a trusted local,
 digest-pinned .NET 10 runtime base containing GNU coreutils and sed as
 `--build-arg RUNTIME_IMAGE=...`. The entry point runs as UID/GID 1654 and
-takes `PLAN LEDGER KEY ATTEMPT SAS_FILE OUTPUT`. It authenticates the
+takes `PLAN LEDGER KEY ATTEMPT NONCE SAS_FILE OUTPUT`. It authenticates the
 attempt via `status` and uses GNU timeout to kill the process group five
 seconds before the cutoff. Allow extra startup and shutdown margin.
 This extra watchdog complements the independent platform cutoff. Run
@@ -138,6 +157,9 @@ Matching totals alone never authorize reuse of a digest.
 ```json
 {
   "RunId": "11111111-2222-4333-8444-555555555555",
+  "Variant": "A",
+  "LedgerStorageProof": "private storage qualification record ID",
+  "PreflightStartedUtc": "2027-01-03T10:00:00Z",
   "Account": "exampleaccount",
   "Container": "example",
   "Prefix": "isolated/seed",
@@ -153,12 +175,12 @@ Matching totals alone never authorize reuse of a digest.
   "AdditionalInventoryCount": 0,
   "SampleKeys": ["sample.bin"],
   "Rates": {
-    "WorkerHour": 0.15,
+    "WorkerHour": 0.40,
     "PerTenThousandReads": 0.01,
     "PerTenThousandLists": 0.1,
     "PerPayloadGB": 0,
     "PerExportGB": 0.2,
-    "IncidentalsPerLaunch": 0.1
+    "IncidentalsPerLaunch": 0.20
   },
   "Preflight": {
     "Seconds": 0, "Reads": 5, "Lists": 4,
@@ -176,6 +198,15 @@ without replacing the ledger. A permit is a trusted controller's record.
 The worker checks the fields and matching plan. A string or boolean
 cannot attest to the real infrastructure.
 
+Set `StopUtc` early enough to allow at least `ShutdownSeconds` until
+`ReleaseByUtc`. Include detection, lost responses, in-flight work,
+control-plane retries, confirmation and billing increments. Reserve
+worker time from `CheckedUtc` through release. Charge other launch costs
+in `IncidentalsPerLaunch`. Use a positive `Reserve.ShutdownEuro` for
+additional cleanup costs, uncertainty and rounding beyond those charges.
+Never count the same expense twice. Reject dispatch if the complete
+envelope cannot be funded. An early stop never refunds an allowance.
+
 ```json
 {
   "RunId": "11111111-2222-4333-8444-555555555555",
@@ -184,39 +215,51 @@ cannot attest to the real infrastructure.
   "CheckedUtc": "2027-01-03T10:00:00Z",
   "StartUtc": "2027-01-03T10:05:00Z",
   "StopUtc": "2027-01-03T10:25:00Z",
+  "ReleaseByUtc": "2027-01-03T10:27:30Z",
+  "ShutdownSeconds": 150,
+  "Nonce": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  "ReleasedNonce": null,
   "ShutdownProof": "tested external stop record ID",
   "Region": "westeurope",
-  "UncommittedCreditEuro": 25,
+  "UncommittedCreditEuro": 32,
   "RenewalVerified": true,
   "NoOutstandingWorkers": true,
   "ScopeAndRoutingVerified": true,
   "SampleAccepted": false,
   "ForecastSeconds": 300,
   "Rates": {
-    "WorkerHour": 0.15,
+    "WorkerHour": 0.40,
     "PerTenThousandReads": 0.01,
     "PerTenThousandLists": 0.1,
     "PerPayloadGB": 0,
     "PerExportGB": 0.2,
-    "IncidentalsPerLaunch": 0.1
+    "IncidentalsPerLaunch": 0.20
   },
   "Reserve": {
     "Seconds": 1650, "Reads": 10, "Lists": 10,
-    "Bytes": 10000000, "Export": 1000000, "Launches": 1
+    "Bytes": 10000000, "Export": 1000000, "Launches": 1,
+    "ShutdownEuro": 0.20
   }
 }
 ```
 
 ## Acceptance and limits
 
-- Cumulative caps across preflight, sample and full run are EUR 8 planned
-  with EUR 2 untouched for risk, 48 billed hours, four launches, one
-  million reads, 1,000 lists, 256 MiB exported and 110 percent of approved
-  bytes capped at 3.6 TB. The sample, including preflight, is also bounded
-  by EUR 1, 1,800 seconds, 1,000 reads and 10 GiB. Never proceed if the
-  actual total could reach EUR 10. Reservations are upper estimates,
+- Cumulative caps across preflight, sample and full run are 48 hours
+  including startup and shutdown, four launches, one million reads,
+  1,000 lists, 256 MiB exported and 110 percent of approved bytes capped
+  at 3.6 TB. The sample, including preflight, is also bounded by EUR 1,
+  1,800 seconds, 1,000 reads and 10 GiB. Reservations are upper estimates
   independent of delayed invoicing. Include overhead outside the worker
   in preflight, incidentals and conservative export margins.
+- Only variant A (2 vCPU, 4 GiB) is supported. The ledger rejects
+  aggregate reservations reaching EUR 30, including sample, previous
+  attempts and release. A sample may cost at most EUR 1 in total.
+  The independent controller must account for accrued and pending costs,
+  retries, detection delay, in-flight work and all charges through
+  confirmed resource release. Count each amount once. Stop early enough
+  to remain below the applicable emergency limit and respect the tighter
+  sample and time caps. Without a proven bound, leave the job stopped.
 - Check sample counts, known digests, ZIP coverage, end-to-end throughput,
   billed time, actual request counters, forecast including small files,
   export integrity, shutdown and residual costs. Only then authorize

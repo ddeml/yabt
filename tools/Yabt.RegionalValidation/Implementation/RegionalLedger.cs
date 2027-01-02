@@ -13,6 +13,7 @@ internal sealed class RegionalLedger : IDisposable
     (
         RegionalAllowance Total,
         RegionalAllowance Sample,
+        Guid[] UsedNonces,
         RegionalPermit? Permit = null,
         string Phase = "initial",
         bool SamplePassed = false,
@@ -51,17 +52,16 @@ internal sealed class RegionalLedger : IDisposable
         try
         {
             _database.Open();
-            using var setup = _database.CreateCommand();
-            setup.CommandText = "PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;";
-            setup.ExecuteNonQuery();
+            ConfigureStorage(_database);
             if (enroll)
             {
+                using var setup = _database.CreateCommand();
                 setup.CommandText = """
                     CREATE TABLE ledger (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB, mac BLOB);
                     CREATE TABLE evidence (path TEXT PRIMARY KEY, data BLOB, mac BLOB) WITHOUT ROWID;
                     """;
                 setup.ExecuteNonQuery();
-                Write(new(plan.Preflight, plan.Preflight), null);
+                Write(new(plan.Preflight, plan.Preflight, []), null);
             }
 
             _ = Read();
@@ -73,6 +73,24 @@ internal sealed class RegionalLedger : IDisposable
         }
     }
 
+    internal static void ConfigureStorage(SqliteConnection database)
+    {
+        using var setup = database.CreateCommand();
+        setup.CommandText = "PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF;";
+        setup.ExecuteNonQuery();
+        setup.CommandText = "PRAGMA synchronous";
+        if (setup.ExecuteScalar() is not 3L)
+        {
+            throw new InvalidDataException("Regional ledger requires SQLite EXTRA synchronization.");
+        }
+
+        setup.CommandText = "PRAGMA journal_mode";
+        if (setup.ExecuteScalar() is not "delete")
+        {
+            throw new InvalidDataException("Regional ledger requires SQLite DELETE rollback journaling.");
+        }
+    }
+
     internal string Status()
     {
         var state = Read();
@@ -81,57 +99,80 @@ internal sealed class RegionalLedger : IDisposable
             Plan.RunId, state.Phase, state.SamplePassed, state.Total, state.Sample,
             state.ObservedInventoryCount, state.ObservedInventoryBytes,
             state.Permit?.Attempt, state.Permit?.Stage, state.Permit?.StopUtc,
+            state.Permit?.ReleaseByUtc, state.Permit?.Nonce, Plan.PreflightStartedUtc,
             ReservedEuro = Plan.ReservedEuro(state.Total),
         });
     }
 
-    internal void Arm(RegionalPermit permit, DateTimeOffset now)
+    internal void Arm(RegionalPermit permit, TimeProvider clock)
     {
-        permit.Validate(Plan, now);
         using var transaction = _database.BeginTransaction(deferred: false);
         var state = Read(transaction);
-        if (permit.Attempt != state.Total.Launches + 1 ||
-            (state.Permit is not null && state.Permit.StopUtc >= now) ||
+        permit.Validate(Plan, clock.GetUtcNow());
+        if (permit.Attempt != state.Total.Launches + 1 || state.UsedNonces.Contains(permit.Nonce) ||
+            permit.ReleasedNonce != state.Permit?.Nonce ||
+            (state.Permit is not null && permit.CheckedUtc < state.Permit.ReleaseByUtc) ||
             state.Phase == "complete" || state.SamplePassed != (permit.Stage == "full"))
         {
             throw new InvalidOperationException("Duplicate, premature or out-of-order dispatch.");
+        }
+
+        // Credit is net of earlier reservations and other subscription obligations.
+        if (permit.UncommittedCreditEuro < RegionalAllowance.EmergencyLimitEuro - Plan.ReservedEuro(state.Total))
+        {
+            throw new InvalidOperationException("Insufficient uncommitted credit through release.");
         }
 
         var sample = permit.Stage == "sample" ? state.Sample.Plus(permit.Reserve) : state.Sample;
         var total = state.Total.Plus(permit.Reserve);
         sample.Validate(Plan, sample: true);
         total.Validate(Plan, sample: false);
-        Write(state with { Total = total, Sample = sample, Permit = permit, Phase = "armed" }, transaction);
+        Write(state with
+        {
+            Total = total, Sample = sample, Permit = permit, Phase = "armed",
+            UsedNonces = [.. state.UsedNonces, permit.Nonce],
+        }, transaction);
+        permit.Validate(Plan, clock.GetUtcNow());
         transaction.Commit();
+        // A slow flush can consume the launch window. Keep the reservation.
+        permit.Validate(Plan, clock.GetUtcNow());
     }
 
-    internal RegionalPermit Claim(int attempt, DateTimeOffset now)
+    internal RegionalPermit Claim(int attempt, Guid nonce, TimeProvider clock)
     {
         using var transaction = _database.BeginTransaction(deferred: false);
         var state = Read(transaction);
         var permit = state.Permit;
-        if (permit is null || state.Phase != "armed" || permit.Attempt != attempt ||
-            now < permit.StartUtc || now >= permit.StopUtc ||
-            (permit.StopUtc - now).TotalSeconds <= permit.ForecastSeconds)
+        if (permit is null || state.Phase != "armed" || permit.Attempt != attempt || permit.Nonce != nonce)
         {
             throw new InvalidOperationException("No valid unused authorization for this attempt.");
         }
 
+        permit.CheckWindow(clock, starting: true);
         Write(state with { Phase = "running" }, transaction);
+        permit.CheckWindow(clock, starting: true);
         transaction.Commit();
+        permit.CheckWindow(clock, starting: true);
         return permit;
+    }
+
+    private State ReadRunning(RegionalPermit permit, SqliteTransaction transaction, TimeProvider clock)
+    {
+        var state = Read(transaction);
+        if (state.Permit != permit || state.Phase != "running")
+        {
+            throw new InvalidOperationException("Superseded or inactive attempt.");
+        }
+        permit.CheckWindow(clock);
+        return state;
     }
 
     // Pin the first complete discovery before reading any payload. A failed
     // sample cannot reopen the discovery interval on another dispatch.
-    internal void PinInventory(RegionalPermit permit, int count, long bytes, DateTimeOffset now)
+    internal void PinInventory(RegionalPermit permit, int count, long bytes, TimeProvider clock)
     {
         using var transaction = _database.BeginTransaction(deferred: false);
-        var state = Read(transaction);
-        if (state.Permit != permit || state.Phase != "running" || now < permit.StartUtc || now >= permit.StopUtc)
-        {
-            throw new InvalidOperationException("Expired or superseded attempt.");
-        }
+        var state = ReadRunning(permit, transaction, clock);
 
         if (state.ObservedInventoryCount is null && state.ObservedInventoryBytes is null &&
             permit.Stage == "sample" && count >= Plan.InventoryCount && count <= Plan.MaximumInventoryCount &&
@@ -144,15 +185,15 @@ internal sealed class RegionalLedger : IDisposable
             throw new InvalidDataException("Inventory count or size changed.");
         }
 
+        permit.CheckWindow(clock);
         transaction.Commit();
     }
 
-    internal void Finish(RegionalPermit permit, DateTimeOffset now)
+    internal void Finish(RegionalPermit permit, TimeProvider clock)
     {
         using var transaction = _database.BeginTransaction(deferred: false);
-        var state = Read(transaction);
-        if (state.Permit != permit || state.Phase != "running" || now < permit.StartUtc || now >= permit.StopUtc ||
-            state.ObservedInventoryCount is null || state.ObservedInventoryBytes is null)
+        var state = ReadRunning(permit, transaction, clock);
+        if (state.ObservedInventoryCount is null || state.ObservedInventoryBytes is null)
         {
             throw new InvalidOperationException("Expired or superseded attempt.");
         }
@@ -162,6 +203,7 @@ internal sealed class RegionalLedger : IDisposable
             Phase = permit.Stage == "sample" ? "sample-passed" : "complete",
             SamplePassed = true,
         }, transaction);
+        permit.CheckWindow(clock);
         transaction.Commit();
     }
 
@@ -178,9 +220,10 @@ internal sealed class RegionalLedger : IDisposable
         return row.Version == blob.Version && row.Length == blob.Length ? row : null;
     }
 
-    internal void Save(IEnumerable<RegionalDigest> rows)
+    internal void Save(RegionalPermit permit, IEnumerable<RegionalDigest> rows, TimeProvider clock)
     {
-        using var transaction = _database.BeginTransaction();
+        using var transaction = _database.BeginTransaction(deferred: false);
+        _ = ReadRunning(permit, transaction, clock);
         using var command = _database.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "INSERT OR REPLACE INTO evidence VALUES($path, $data, $mac)";
@@ -192,6 +235,7 @@ internal sealed class RegionalLedger : IDisposable
             command.ExecuteNonQuery();
         }
 
+        permit.CheckWindow(clock);
         transaction.Commit();
     }
 

@@ -25,6 +25,9 @@ internal sealed record ValidationPlan
     RegionalRates Rates,
     RegionalAllowance Preflight,
     decimal PreflightIncidentalsEuro,
+    string Variant,
+    string LedgerStorageProof,
+    DateTimeOffset PreflightStartedUtc,
     int AdditionalInventoryCount = 0,
     long AdditionalInventoryBytes = 0
 )
@@ -51,7 +54,9 @@ internal sealed record ValidationPlan
 
     internal void Validate()
     {
-        if (RunId == Guid.Empty || !Regex.IsMatch(Account, @"\A[a-z0-9]{3,24}\z") ||
+        if (Variant != "A" || string.IsNullOrWhiteSpace(LedgerStorageProof) ||
+            PreflightStartedUtc < RegionalPermit.Earliest || PreflightStartedUtc >= RegionalPermit.Earliest.AddMonths(1) ||
+            RunId == Guid.Empty || !Regex.IsMatch(Account, @"\A[a-z0-9]{3,24}\z") ||
             !Regex.IsMatch(Container, @"\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z") ||
             ObjectPath.Parse(Prefix).IsRoot || string.IsNullOrWhiteSpace(ArchiveId) ||
             string.IsNullOrWhiteSpace(ScopeProof) ||
@@ -80,7 +85,7 @@ internal sealed record ValidationPlan
 
         Rates.Validate();
         if (Preflight is not { Seconds: 0, Launches: 0, Reads: > 0, Lists: > 0, Bytes: >= 0, Export: >= 0 } ||
-            PreflightIncidentalsEuro <= 0m)
+            Preflight.ShutdownEuro != 0m || PreflightIncidentalsEuro <= 0m)
         {
             throw new InvalidDataException("A prior metadata and incidental cost reservation is required.");
         }

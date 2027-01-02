@@ -10,6 +10,7 @@ internal static class RegionalWorker
     (
         RegionalLedger ledger,
         int attempt,
+        Guid nonce,
         byte[] key,
         string sas,
         string output,
@@ -19,7 +20,7 @@ internal static class RegionalWorker
     )
     {
         var start = clock.GetTimestamp();
-        var permit = ledger.Claim(attempt, clock.GetUtcNow());
+        var permit = ledger.Claim(attempt, nonce, clock);
         var plan = ledger.Plan;
         using var timer = new CancellationTokenSource(permit.StopUtc - clock.GetUtcNow(), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
@@ -39,7 +40,7 @@ internal static class RegionalWorker
             total += blob.Length;
         }
 
-        ledger.PinInventory(permit, listing.Count, total, clock.GetUtcNow());
+        ledger.PinInventory(permit, listing.Count, total, clock);
 
         var sample = permit.Stage == "sample";
         var selection = sample ? plan.SampleKeys.ToHashSet(StringComparer.Ordinal) : null;
@@ -60,7 +61,8 @@ internal static class RegionalWorker
                 pending.Add(row);
                 if (pending.Count >= 128 || row.Length >= 256L << 20)
                 {
-                    ledger.Save(pending);
+                    reader.CheckTime(token);
+                    ledger.Save(permit, pending, clock);
                     pending.Clear();
                 }
             }
@@ -68,7 +70,8 @@ internal static class RegionalWorker
             export.Append(row);
         }
 
-        if (pending.Count > 0) { ledger.Save(pending); }
+        reader.CheckTime(token);
+        if (pending.Count > 0) { ledger.Save(permit, pending, clock); }
         if (export.Count != (selection?.Count ?? listing.Count) || (!sample && export.Bytes != total))
         {
             throw new InvalidDataException("Incomplete inventory export.");
@@ -91,7 +94,7 @@ internal static class RegionalWorker
         stream.Close();
         reader.CheckTime(token);
         File.Move(partial, output, overwrite: false);
-        ledger.Finish(permit, clock.GetUtcNow());
+        ledger.Finish(permit, clock);
         return JsonSerializer.Serialize(new
         {
             plan.RunId, permit.Stage, permit.Attempt, export.Count, export.Bytes,

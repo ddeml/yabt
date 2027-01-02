@@ -24,7 +24,7 @@ public sealed class RegionalValidationTests
         var sample = fixture.Permit();
         using (var ledger = fixture.Open(true))
         {
-            ledger.Arm(sample, fixture.Time.Now);
+            ledger.Arm(sample, fixture.Time);
             await fixture.RunAsync(ledger, sample);
         }
 
@@ -32,9 +32,9 @@ public sealed class RegionalValidationTests
         var status = JsonSerializer.Deserialize<JsonElement>(reopened.Status());
         Assert.AreEqual(101, status.GetProperty("ObservedInventoryCount").GetInt32());
         Assert.AreEqual(340L, status.GetProperty("ObservedInventoryBytes").GetInt64());
-        fixture.Time.Now = sample.StopUtc.AddSeconds(1);
-        var full = fixture.Permit(2, "full") with { Reserve = new(300, 101, 4, 340, 65536, 1) };
-        reopened.Arm(full, fixture.Time.Now);
+        fixture.Time.Now = sample.ReleaseByUtc.AddSeconds(1);
+        var full = fixture.Permit(2, "full") with { Reserve = new(300, 101, 4, 340, 65536, 1, 0.05m) };
+        reopened.Arm(full, fixture.Time);
         var result = JsonSerializer.Deserialize<JsonElement>(await fixture.RunAsync(reopened, full));
         Assert.AreEqual(101, result.GetProperty("Count").GetInt32());
         Assert.AreEqual(340L, result.GetProperty("Bytes").GetInt64());
@@ -57,7 +57,7 @@ public sealed class RegionalValidationTests
         };
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync(ledger, sample));
         Assert.AreEqual(0, fixture.Gets);
     }
@@ -83,13 +83,13 @@ public sealed class RegionalValidationTests
         };
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await fixture.RunAsync(ledger, sample);
         Assert.AreEqual(1, fixture.Gets);
-        fixture.Time.Now = sample.StopUtc.AddSeconds(1);
+        fixture.Time.Now = sample.ReleaseByUtc.AddSeconds(1);
         fixture.ExtraObjects++;
-        var full = fixture.Permit(2, "full") with { Reserve = new(300, 101, 4, 340, 65536, 1) };
-        ledger.Arm(full, fixture.Time.Now);
+        var full = fixture.Permit(2, "full") with { Reserve = new(300, 101, 4, 340, 65536, 1, 0.05m) };
+        ledger.Arm(full, fixture.Time);
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync(ledger, full));
         Assert.AreEqual(1, fixture.Gets);
         Assert.IsFalse(File.Exists(fixture.Output(2)));
@@ -102,7 +102,7 @@ public sealed class RegionalValidationTests
         var sample = fixture.Permit();
         using (var ledger = fixture.Open(enroll: true))
         {
-            ledger.Arm(sample, fixture.Time.Now);
+            ledger.Arm(sample, fixture.Time);
             await fixture.RunAsync(ledger, sample);
             Assert.AreEqual(1, fixture.Gets);
             Assert.AreEqual(2, fixture.Lists);
@@ -126,15 +126,15 @@ public sealed class RegionalValidationTests
         Assert.AreEqual(Convert.ToHexString(HMACSHA256.HashData(fixture.Key, message)), footer.GetProperty("Mac").GetString());
 
         using var reopened = fixture.Open();
-        fixture.Time.Now = sample.StopUtc.AddSeconds(1);
+        fixture.Time.Now = sample.ReleaseByUtc.AddSeconds(1);
         var full = fixture.Permit(2, "full");
-        reopened.Arm(full, fixture.Time.Now);
+        reopened.Arm(full, fixture.Time);
         await fixture.RunAsync(reopened, full);
         Assert.AreEqual(2, fixture.Gets);
         Assert.AreEqual(4, fixture.Lists);
         Assert.AreEqual(4, File.ReadLines(fixture.Output(2)).Count());
-        fixture.Time.Now = full.StopUtc.AddSeconds(1);
-        Assert.Throws<InvalidOperationException>(() => reopened.Arm(fixture.Permit(3, "full"), fixture.Time.Now));
+        fixture.Time.Now = full.ReleaseByUtc.AddSeconds(1);
+        Assert.Throws<InvalidOperationException>(() => reopened.Arm(fixture.Permit(3, "full"), fixture.Time));
     }
 
     [TestMethod]
@@ -150,7 +150,7 @@ public sealed class RegionalValidationTests
         };
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await fixture.RunAsync(ledger, sample);
         Assert.AreEqual(1, fixture.Gets);
         Assert.AreEqual(2, fixture.Lists);
@@ -173,7 +173,7 @@ public sealed class RegionalValidationTests
         };
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync(ledger, sample));
         Assert.IsFalse(File.Exists(fixture.Output(1)));
     }
@@ -186,7 +186,7 @@ public sealed class RegionalValidationTests
         Assert.Throws<InvalidDataException>(() => (plan with { Preflight = new() }).Validate());
         fixture.Plan = plan with { Preflight = plan.Preflight with { Lists = 997 } };
         using var ledger = fixture.Open(true);
-        Assert.Throws<InvalidOperationException>(() => ledger.Arm(fixture.Permit(), fixture.Time.Now));
+        Assert.Throws<InvalidOperationException>(() => ledger.Arm(fixture.Permit(), fixture.Time));
     }
 
     [TestMethod]
@@ -198,7 +198,7 @@ public sealed class RegionalValidationTests
                 "example/seed/a # %.txt.yabt-manifest.json";
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync(ledger, sample));
         Assert.AreEqual(0, fixture.Gets);
     }
@@ -223,7 +223,7 @@ public sealed class RegionalValidationTests
         };
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await fixture.RunAsync(ledger, sample);
         Assert.AreEqual(4, fixture.Lists);
         Assert.AreEqual(1, fixture.Gets);
@@ -235,12 +235,12 @@ public sealed class RegionalValidationTests
         using var fixture = new RegionalFixture();
         using var ledger = fixture.Open(true);
         var sample = fixture.Permit();
-        ledger.Arm(sample, fixture.Time.Now);
+        ledger.Arm(sample, fixture.Time);
         await fixture.RunAsync(ledger, sample);
         fixture.Version = "0xDD";
-        fixture.Time.Now = sample.StopUtc.AddMinutes(1);
+        fixture.Time.Now = sample.ReleaseByUtc.AddMinutes(1);
         var full = fixture.Permit(2, "full");
-        ledger.Arm(full, fixture.Time.Now);
+        ledger.Arm(full, fixture.Time);
         await fixture.RunAsync(ledger, full);
         Assert.AreEqual(3, fixture.Gets);
     }
@@ -252,7 +252,7 @@ public sealed class RegionalValidationTests
         Assert.Throws<SqliteException>(() => fixture.Open());
         using (var ledger = fixture.Open(true))
         {
-            ledger.Arm(fixture.Permit(), fixture.Time.Now);
+            ledger.Arm(fixture.Permit(), fixture.Time);
         }
 
         Assert.Throws<IOException>(() => fixture.Open(enroll: true));
@@ -274,15 +274,15 @@ public sealed class RegionalValidationTests
         using var fixture = new RegionalFixture();
         using var ledger = fixture.Open(true);
         var now = fixture.Time.Now;
-        var permit = fixture.Permit() with { Reserve = new(1501, 600, 4, 10, 4000, 1) };
-        ledger.Arm(permit, now);
+        var permit = fixture.Permit() with { Reserve = new(1501, 600, 4, 10, 4000, 1, 0.05m) };
+        ledger.Arm(permit, fixture.Time);
         using var other = fixture.Open();
-        Assert.Throws<InvalidOperationException>(() => other.Arm(permit, now));
-        ledger.Claim(1, now);
-        Assert.Throws<InvalidOperationException>(() => other.Claim(1, now));
+        Assert.Throws<InvalidOperationException>(() => other.Arm(permit, fixture.Time));
+        ledger.Claim(1, permit.Nonce, fixture.Time);
+        Assert.Throws<InvalidOperationException>(() => other.Claim(1, permit.Nonce, fixture.Time));
         fixture.Time.Now = now.AddHours(1);
-        Assert.Throws<InvalidOperationException>(() => other.Arm(fixture.Permit(2), fixture.Time.Now));
-        Assert.Throws<InvalidOperationException>(() => other.Arm(fixture.Permit(2, "full"), fixture.Time.Now));
+        Assert.Throws<InvalidOperationException>(() => other.Arm(fixture.Permit(2), fixture.Time));
+        Assert.Throws<InvalidOperationException>(() => other.Arm(fixture.Permit(2, "full"), fixture.Time));
     }
 
     [TestMethod]
@@ -309,14 +309,14 @@ public sealed class RegionalValidationTests
         };
         foreach (var gate in invalid)
         {
-            Assert.Throws<InvalidOperationException>(() => ledger.Arm(gate, fixture.Time.Now));
+            Assert.Throws<InvalidOperationException>(() => ledger.Arm(gate, fixture.Time));
         }
 
         fixture.Time.Now = fixture.Time.Now.AddMonths(-1);
-        Assert.Throws<InvalidOperationException>(() => ledger.Arm(fixture.Permit(), fixture.Time.Now));
+        Assert.Throws<InvalidOperationException>(() => ledger.Arm(fixture.Permit(), fixture.Time));
         Assert.Throws<InvalidOperationException>(() =>
             new RegionalAllowance(Seconds: 48 * 3600, Launches: 1)
-                .Validate(fixture.Plan with { Rates = permit.Rates with { WorkerHour = 0.17m } }, sample: false));
+                .Validate(fixture.Plan with { Rates = permit.Rates with { WorkerHour = 0.63m } }, sample: false));
     }
 
     [TestMethod]
@@ -365,12 +365,12 @@ public sealed class RegionalValidationTests
             case "cancellation": fixture.MutateGet = _ => cancellation.Cancel(); break;
         }
 
-        ledger.Arm(permit, fixture.Time.Now);
+        ledger.Arm(permit, fixture.Time);
         var error = await Assert.ThrowsAsync<Exception>(() => fixture.RunAsync(ledger, permit, cancellation.Token));
         Assert.IsTrue(error is InvalidOperationException or InvalidDataException or HttpRequestException or
             OperationCanceledException or TimeoutException or EndOfStreamException, error.GetType().Name);
         Assert.IsFalse(File.Exists(fixture.Output(1)));
         Assert.IsTrue(fixture.Gets <= 1);
-        Assert.Throws<InvalidOperationException>(() => ledger.Claim(1, permit.StartUtc));
+        Assert.Throws<InvalidOperationException>(() => ledger.Claim(1, permit.Nonce, fixture.Time));
     }
 }

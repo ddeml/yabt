@@ -10,6 +10,10 @@ internal sealed record RegionalPermit
     DateTimeOffset CheckedUtc,
     DateTimeOffset StartUtc,
     DateTimeOffset StopUtc,
+    DateTimeOffset ReleaseByUtc,
+    int ShutdownSeconds,
+    Guid Nonce,
+    Guid? ReleasedNonce,
     string ShutdownProof,
     string Region,
     decimal UncommittedCreditEuro,
@@ -22,21 +26,36 @@ internal sealed record RegionalPermit
     RegionalAllowance Reserve
 )
 {
-    private static readonly DateTimeOffset Earliest = new(2026, 12, 31, 23, 0, 0, TimeSpan.Zero);
+    internal static readonly DateTimeOffset Earliest = new(2026, 12, 31, 23, 0, 0, TimeSpan.Zero);
 
     internal void Validate(ValidationPlan plan, DateTimeOffset now)
     {
+        var window = Stage == "sample" ? RegionalAllowance.SampleSeconds : RegionalAllowance.JobSeconds;
         if (RunId != plan.RunId || Attempt < 1 || Stage is not ("sample" or "full") ||
-            CheckedUtc < Earliest || CheckedUtc > now || now > StartUtc ||
+            CheckedUtc < plan.PreflightStartedUtc || CheckedUtc > now || now > StartUtc ||
+            ReleaseByUtc - plan.PreflightStartedUtc > TimeSpan.FromSeconds(window) ||
             StartUtc - CheckedUtc > TimeSpan.FromMinutes(30) || StopUtc <= StartUtc ||
-            StopUtc > Earliest.AddMonths(1) || StopUtc - now > TimeSpan.FromSeconds(Reserve.Seconds) ||
+            Nonce == Guid.Empty || Nonce == RunId || Nonce == ReleasedNonce ||
+            ShutdownSeconds <= 0 || ReleaseByUtc - StopUtc < TimeSpan.FromSeconds(ShutdownSeconds) ||
+            ReleaseByUtc > Earliest.AddMonths(1) ||
+            Reserve is not { Seconds: > 0 and <= RegionalAllowance.JobSeconds, Reads: > 0, Lists: > 0,
+                Bytes: > 0, Export: > 0, Launches: 1, ShutdownEuro: > 0 } ||
+            ReleaseByUtc - CheckedUtc > TimeSpan.FromSeconds(Reserve.Seconds) ||
             string.IsNullOrWhiteSpace(ShutdownProof) || Region != "westeurope" ||
-            UncommittedCreditEuro < 10 || !RenewalVerified || !NoOutstandingWorkers ||
+            !RenewalVerified || !NoOutstandingWorkers ||
             !ScopeAndRoutingVerified || Rates != plan.Rates || (Stage == "full" && !SampleAccepted) ||
-            ForecastSeconds <= 0 || ForecastSeconds >= (StopUtc - StartUtc).TotalSeconds ||
-            Reserve is not { Seconds: > 0, Reads: > 0, Lists: > 0, Bytes: > 0, Export: > 0, Launches: 1 })
+            ForecastSeconds <= 0 || ForecastSeconds >= (StopUtc - StartUtc).TotalSeconds)
         {
             throw new InvalidOperationException("Regional dispatch prerequisites are not satisfied.");
+        }
+    }
+
+    internal void CheckWindow(TimeProvider clock, bool starting = false)
+    {
+        var now = clock.GetUtcNow();
+        if (now < StartUtc || now >= StopUtc || (starting && (StopUtc - now).TotalSeconds <= ForecastSeconds))
+        {
+            throw new InvalidOperationException("Attempt outside its funded execution window.");
         }
     }
 }

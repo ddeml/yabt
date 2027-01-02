@@ -4,7 +4,7 @@
 set -eu
 guard="$(dirname "$0")/regional-watchdog.sh"
 temp=$(mktemp -d /tmp/watchdog.XXXXXXXX)
-export PATH="$temp:$PATH" RESULT="$temp/launched"
+export PATH="$temp:$PATH" RESULT="$temp/launched" NONCE=11111111-2222-4333-8444-555555555555
 cat >"$temp/dotnet" <<'STUB'
 #!/bin/sh
 set -eu
@@ -15,10 +15,10 @@ case "$2" in
         phase=armed
         [ "$MODE" != reused ] || phase=running
         stop=$(date -u -d "@$(($(date -u +%s) + WINDOW))" +%Y-%m-%dT%H:%M:%S.1234567+00:00)
-        printf '{"Phase":"%s","Attempt":1,"Stage":"%s","StopUtc":"%s","ReservedEuro":0.1}\n' "$phase" "$STAGE" "$stop"
+        printf '{"Phase":"%s","Attempt":1,"Stage":"%s","StopUtc":"%s","Nonce":"%s","ReservedEuro":0.1}\n' "$phase" "$STAGE" "$stop" "$NONCE"
         ;;
     run)
-        [ "$#" = 8 ] && [ "$3" = plan ] && [ "$8" = out ] || exit 126
+        [ "$#" = 9 ] && [ "$3" = plan ] && [ "$7" = "$NONCE" ] && [ "$9" = out ] || exit 126
         echo 1 >>"$RESULT"
         echo 'private error text' >&2
         if [ "$MODE" = hang ]; then trap '' TERM; sleep 60; fi
@@ -33,7 +33,7 @@ check() {
     export MODE="$1" STAGE="$2" WINDOW="$3"
     : >"$RESULT"
     status=0
-    sh "$guard" plan ledger key "$4" sas out >"$temp/log" 2>&1 || status=$?
+    sh "$guard" plan ledger key "$4" "${7-$NONCE}" sas out >"$temp/log" 2>&1 || status=$?
     [ "$status" = "$5" ] || { echo "unexpected exit $status for $MODE"; exit 1; }
     [ "$(wc -l <"$RESULT")" = "$6" ] || { echo "dispatch count mismatch for $MODE"; exit 1; }
     if grep -q 'private error text' "$temp/log"; then exit 1; fi
@@ -45,6 +45,7 @@ check fail sample 30 1 23 1
 check reused sample 30 1 125 0
 check corrupt sample 30 1 125 0
 check ok sample 30 2 125 0
+check ok sample 30 1 125 0 11111111-2222-4333-8444-555555555556
 check ok sample -1 1 125 0
 check ok sample 4 1 125 0
 check ok sample 1900 1 125 0
@@ -55,4 +56,4 @@ check hang sample 8 1 137 1
 start=$(date -u +%s)
 check blocked sample 60 1 125 0
 [ "$(($(date -u +%s) - start))" -lt 15 ]
-echo '12 watchdog cases passed, including stalled worker and blocked status.'
+echo '13 watchdog cases passed, including stale nonce, stalled worker and blocked status.'

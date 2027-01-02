@@ -27,6 +27,7 @@ internal sealed record RegionalRates
             PerTenThousandLists * allowance.Lists / 10000m +
             PerPayloadGB * allowance.Bytes / 1_000_000_000m +
             PerExportGB * allowance.Export / 1_000_000_000m +
-            IncidentalsPerLaunch * allowance.Launches
+            IncidentalsPerLaunch * allowance.Launches +
+            allowance.ShutdownEuro
         )) / 1_000_000m;
 }

@@ -16,6 +16,7 @@ internal sealed class RegionalFixture : HttpMessageHandler
     }
 
     private readonly DirectoryInfo _folder = Directory.CreateTempSubdirectory();
+    private readonly Guid[] _nonces = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
     internal Clock Time { get; } = new();
     internal byte[] Key { get; } = RandomNumberGenerator.GetBytes(32);
     internal string Database => Path.Combine(_folder.FullName, "ledger.db");
@@ -31,14 +32,15 @@ internal sealed class RegionalFixture : HttpMessageHandler
     (
         Guid.NewGuid(), "fixture", "archive", "example/seed", "synthetic", "proof", "\"root\"", null, "", ".yabt-hist",
         43, 2, ["a # %.txt"], new(0.10m, 0.02m, 0.1m, 0m, 0.1m, 0.05m),
-        new(Reads: 1, Lists: 1, Bytes: 1), 0.01m
+        new(Reads: 1, Lists: 1, Bytes: 1), 0.01m, "A", "synthetic-volume", new Clock().Now
     );
 
     internal RegionalPermit Permit(int attempt = 1, string stage = "sample") => new
     (
-        Plan.RunId, attempt, stage, Time.Now, Time.Now, Time.Now.AddMinutes(5),
+        Plan.RunId, attempt, stage, Time.Now, Time.Now, Time.Now.AddMinutes(4),
+        Time.Now.AddMinutes(5), 60, _nonces[attempt - 1], attempt == 1 ? null : _nonces[attempt - 2],
         "test-only", "westeurope", 100, true, true, true, stage == "full", 20, Plan.Rates,
-        new(300, 10, 4, stage == "sample" ? 3 : 43, 20000, 1)
+        new(300, 10, 4, stage == "sample" ? 3 : 43, 20000, 1, 0.05m)
     );
 
     internal RegionalLedger Open(bool enroll = false) => new(Database, Plan, Key, enroll);
@@ -54,7 +56,7 @@ internal sealed class RegionalFixture : HttpMessageHandler
         using var client = new HttpClient(this, disposeHandler: false);
         return await RegionalWorker.RunAsync
         (
-            ledger, permit.Attempt, Key, $"sp=rl&sr=c&spr=https&sig=fake&se={expires}",
+            ledger, permit.Attempt, permit.Nonce, Key, $"sp=rl&sr=c&spr=https&sig=fake&se={expires}",
             Output(permit.Attempt), client, Time, cancellationToken
         );
     }

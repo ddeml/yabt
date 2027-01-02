@@ -415,6 +415,15 @@ separate from ordinary backup. External credit, location, rates, cost
 ledger and independent shutdown gates must hold before any dispatch.
 See `docs/backup-resume-validation.md` and `docs/regional-validation.md`.
 
+The January regional reader supports variant A only. Reserve strictly
+below EUR 30 through confirmed resource release, including a sample of
+at most EUR 1. Count all elapsed time from preflight toward the sample
+and total limits. Never refresh the budget on retry. Bind each attempt
+to a fresh nonce and require independent release of its predecessor.
+Local cutoff and SQLite probes cannot prove the live control plane,
+durability or rollback protection. Require separate approval for paid
+proofs. See `docs/regional-shutdown.md` and `docs/regional-volume-probe.md`.
+
 Backup location validation is bounded and best effort. Before target
 initialization or locking, the provider rejects known overlap between the
 selected source subtree and the whole writable target root, including history,
